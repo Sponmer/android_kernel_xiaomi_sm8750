@@ -67,6 +67,7 @@ struct mca_log_buf_info {
 	char *log_buff_cache[MCA_LOG_BUFF_COUNT];
 	char *log_buff;
 	int info_level_flag;
+	int time_offset;
 };
 
 struct mca_cur_time {
@@ -90,6 +91,7 @@ enum mca_log_sysfs_type {
 	MCA_LOG_ATTR_DUMP_CHARGE_LOG_INFO,
 	MCA_LOG_ATTR_CONSOLE_LOG_LEVEL,
 	MCA_LOG_ATTR_WRITE_LOG,
+	MCA_LOG_ATTR_TIME_OFFSET,
 };
 
 static struct mca_log_buf_info g_mca_log_info;
@@ -104,6 +106,7 @@ static void mca_log_get_cur_time(struct mca_cur_time *tm)
 
 	ktime_get_real_ts64(&now);
 	now.tv_sec -= sys_tz.tz_minuteswest * 60;
+	now.tv_sec += READ_ONCE(g_mca_log_info.time_offset);
 	rtc_time64_to_tm(now.tv_sec, &tm->tm);
 	tm->cur_ms = now.tv_nsec / 1000000;
 }
@@ -313,6 +316,8 @@ static struct mca_sysfs_attr_info mca_log_sysfs_field_tbl[] = {
 			  console_log_level),
 	mca_sysfs_attr_wo(mca_log_sysfs, 0220, MCA_LOG_ATTR_WRITE_LOG,
 			  write_log),
+	mca_sysfs_attr_rw(mca_log_sysfs, 0660, MCA_LOG_ATTR_TIME_OFFSET,
+			  time_offset),
 };
 
 #define MCA_LOG_SYSFS_ATTRS_SIZE ARRAY_SIZE(mca_log_sysfs_field_tbl)
@@ -408,6 +413,10 @@ static ssize_t mca_log_sysfs_store(struct device *dev,
 		log_info->console_level = value;
 		pr_err("console level is %d\n", log_info->console_level);
 		break;
+	case MCA_LOG_ATTR_TIME_OFFSET:
+		/* Stock input is milliseconds; cached/read-back value is seconds. */
+		WRITE_ONCE(log_info->time_offset, value / 1000);
+		break;
 	case MCA_LOG_ATTR_WRITE_LOG:
 		__mca_log_info("[write_log] %s", buf);
 		break;
@@ -479,6 +488,10 @@ static ssize_t mca_log_sysfs_show(struct device *dev,
 	case MCA_LOG_ATTR_DUMP_CHARGE_LOG_INFO:
 		len = mca_log_charge_log_dump_log_context(buf);
 		break;
+	case MCA_LOG_ATTR_TIME_OFFSET:
+		len = snprintf(buf, PAGE_SIZE, "%d\n",
+			       READ_ONCE(log_info->time_offset));
+		break;
 	case MCA_LOG_ATTR_CONSOLE_LOG_LEVEL:
 		len = snprintf(buf, PAGE_SIZE, "%d\n", log_info->console_level);
 		break;
@@ -520,8 +533,6 @@ static void mca_log_sysfs_remove_group(struct mca_log_buf_info *info)
 static int __init mca_log_init(void)
 {
 	struct mca_log_buf_info *info = &g_mca_log_info;
-	struct device_node *np;
-	bool log_uninitialized;
 
 	info->log_buff = kzalloc(PAGE_SIZE, GFP_KERNEL);
 	if (!info->log_buff)
@@ -539,24 +550,7 @@ static int __init mca_log_init(void)
 	info->console_level = MCA_LOG_LEVEL_ERROR;
 	info->init_flag = 1;
 	pr_err("charge_boot_mode %d\n", charge_boot_mode);
-
-	np = of_find_node_by_path("/mca_xring_usb");
-	if (!np) {
-		pr_err("Failed to find /mca_xring_usb node.\n");
-		log_uninitialized = false;
-	} else {
-		log_uninitialized =
-			of_property_read_bool(np, "mca_log_not_init");
-	}
-
-	if (log_uninitialized) {
-		pr_info("mca_log_not_init is set.\n");
-		info->info_level_flag = 0;
-	} else {
-		pr_info("mca_log_not_init is not set.\n");
-		info->info_level_flag = 1;
-	}
-	of_node_put(np);
+	info->info_level_flag = 1;
 
 	return 0;
 }
