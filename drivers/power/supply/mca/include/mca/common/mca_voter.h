@@ -26,6 +26,8 @@ int mca_get_client_vote_locked(struct mca_votable *votable,
 int mca_get_client_vote(struct mca_votable *votable, const char *client_str);
 int mca_get_effective_result_locked(struct mca_votable *votable);
 int mca_get_effective_result(struct mca_votable *votable);
+/* Lookup and read are drained by destroy; absent names leave result unchanged. */
+int mca_get_effective_result_by_name(const char *name, int *result);
 const char *mca_get_effective_client_locked(struct mca_votable *votable);
 const char *mca_get_effective_client(struct mca_votable *votable);
 int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled,
@@ -39,6 +41,7 @@ struct mca_votable *mca_create_votable(
 	int (*callback)(struct mca_votable *votable, void *data,
 			int effective_result, const char *effective_client),
 	int default_value, void *data);
+/* May sleep; do not hold locks needed by named reads or debugfs callbacks. */
 void mca_destroy_votable(struct mca_votable *votable);
 
 #endif /* _MCA_COMMON_MCA_VOTER_H_ */

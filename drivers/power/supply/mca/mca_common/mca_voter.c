@@ -18,6 +18,7 @@
  */
 #include <mca/common/mca_log.h>
 #include <mca/common/mca_voter.h>
+#include <linux/srcu.h>
 
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "mca_voter"
@@ -31,6 +32,7 @@
 
 static DEFINE_SPINLOCK(votable_list_slock);
 static LIST_HEAD(votable_list);
+DEFINE_STATIC_SRCU(mca_voter_read_srcu);
 
 static struct dentry *debug_root;
 
@@ -643,9 +645,8 @@ int mca_vote_override(struct mca_votable *votable, const char *override_client,
 		rc = votable->callback(votable, votable->data, val,
 				       override_client);
 		if (!rc) {
-			memcpy(votable->override_client, override_client,
-			       max(strlen(override_client) + 1,
-				   CLIENT_MAX_LEN));
+			strncpy(votable->override_client, override_client,
+				CLIENT_MAX_LEN);
 			votable->override_result = val;
 			mca_log_err("%s ovrried vote %d", override_client,
 				    votable->override_result);
@@ -714,6 +715,24 @@ out:
 		return NULL;
 }
 EXPORT_SYMBOL(mca_find_votable);
+
+int mca_get_effective_result_by_name(const char *name, int *result)
+{
+	struct mca_votable *votable;
+	int idx, ret = -ENOENT;
+
+	if (!name || !result)
+		return -EINVAL;
+	idx = srcu_read_lock(&mca_voter_read_srcu);
+	votable = mca_find_votable(name);
+	if (votable) {
+		*result = mca_get_effective_result(votable);
+		ret = 0;
+	}
+	srcu_read_unlock(&mca_voter_read_srcu, idx);
+	return ret;
+}
+EXPORT_SYMBOL(mca_get_effective_result_by_name);
 
 static int mca_force_active_get(void *data, u64 *val)
 {
@@ -870,9 +889,7 @@ struct mca_votable *mca_create_votable(
 		votable->effective_result = 0;
 	votable->effective_client_id = -EINVAL;
 
-	spin_lock_irqsave(&votable_list_slock, flags);
-	list_add(&votable->list, &votable_list);
-	spin_unlock_irqrestore(&votable_list_slock, flags);
+	votable->default_value = default_value;
 
 	votable->root = debugfs_create_dir(name, debug_root);
 	if (!votable->root) {
@@ -909,7 +926,10 @@ struct mca_votable *mca_create_votable(
 		return ERR_PTR(-EEXIST);
 	}
 
-	votable->default_value = default_value;
+	/* Publish only completely initialized voters, never failed allocations. */
+	spin_lock_irqsave(&votable_list_slock, flags);
+	list_add(&votable->list, &votable_list);
+	spin_unlock_irqrestore(&votable_list_slock, flags);
 
 	return votable;
 }
@@ -926,6 +946,7 @@ void mca_destroy_votable(struct mca_votable *votable)
 	spin_lock_irqsave(&votable_list_slock, flags);
 	list_del(&votable->list);
 	spin_unlock_irqrestore(&votable_list_slock, flags);
+	synchronize_srcu(&mca_voter_read_srcu);
 
 	debugfs_remove_recursive(votable->root);
 
