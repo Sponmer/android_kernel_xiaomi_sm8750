@@ -33,7 +33,6 @@
 #define MCA_LOG_TAG "cp_sc8581"
 #endif
 
-#define MAX_LENGTH_BYTE 600
 #define MAX_REG_COUNT 0x42
 #define MCA_SET_OVPGATE_COUNT 10
 
@@ -192,7 +191,6 @@ static ssize_t cp_debugfs_show(void *priv_data, char *buf)
 	u8 val = 0;
 	ssize_t count = 0;
 	int ret = 0;
-	char read_buf[MAX_LENGTH_BYTE] = { '\0' };
 	int i;
 
 	if (!dev_data || !attr_info) {
@@ -208,13 +206,12 @@ static ssize_t cp_debugfs_show(void *priv_data, char *buf)
 		count = scnprintf(buf, PAGE_SIZE, "%x\n", reg_info.count);
 		break;
 	case CP_DEBUG_PROP_DATA:
-		for (i = 0; i < reg_info.count; i++) {
+		for (i = 0; i < reg_info.count && count < PAGE_SIZE - 1; i++) {
 			ret = cp_read_byte(dev_data->client,
 					   (reg_info.address + i), &val);
-			count += scnprintf(read_buf, MAX_LENGTH_BYTE,
+			count += scnprintf(buf + count, PAGE_SIZE - count,
 					   "%02x: %02x\n", reg_info.address + i,
 					   val);
-			strcat(buf, read_buf);
 		}
 		break;
 	default:
@@ -246,12 +243,7 @@ static ssize_t cp_debugfs_store(void *priv_data, const char *buf, size_t count)
 		reg_info.address = val;
 		break;
 	case CP_DEBUG_PROP_COUNT:
-		if (val > MAX_REG_COUNT)
-			reg_info.count = MAX_REG_COUNT;
-		else if (reg_info.count < 1)
-			reg_info.count = 1;
-		else
-			reg_info.count = val;
+		reg_info.count = clamp(val, 1, MAX_REG_COUNT);
 		break;
 	case CP_DEBUG_PROP_DATA:
 		ret = cp_write_byte(dev_data->client, reg_info.address, val);
@@ -1320,7 +1312,7 @@ static int sc8581_get_tdie(struct sc8581_device *cp, int *tdie)
 		ret |= cp_read_byte(cp->client, SC8581_REG_28, &byte_l);
 		if (ret) {
 			mca_log_err("read tdie adc failed, ret=%d\n", ret);
-			return 0;
+			return ret;
 		}
 		val = (byte_h & SC8581_TDIE_POL_H_MASK << 8) |
 		      (byte_l & SC8581_TDIE_POL_L_MASK);
@@ -1965,20 +1957,6 @@ static int ops_cp_set_mode(int value, void *chg_dev)
 	return ret;
 }
 
-static int ops_cp_set_default_mode(void *chg_dev)
-{
-	struct sc8581_device *sc = (struct sc8581_device *)chg_dev;
-	int ret = 0;
-
-	ret = sc8581_set_operation_mode(sc, SC8581_FORWARD_2_1_CHARGER_MODE);
-
-	if (ret)
-		mca_log_err("%s failed set cp default charge mode\n",
-			    sc->log_tag);
-
-	return ret;
-}
-
 static int ops_cp_get_mode(int *mode, void *chg_dev)
 {
 	struct sc8581_device *bq = (struct sc8581_device *)chg_dev;
@@ -2261,18 +2239,6 @@ static int ops_cp_set_revchg(bool enable, void *data)
 	return -1;
 }
 
-static int ops_cp_check_iic_ok(void *chg_dev)
-{
-	struct sc8581_device *sc = (struct sc8581_device *)chg_dev;
-	int ret = 0;
-
-	ret = cp_charge_detect_device(sc);
-	if (ret < 0)
-		mca_log_err("cp iic error\n");
-
-	return ret;
-}
-
 static struct platform_class_cp_ops sc8581_chg_ops = {
 	.cp_set_enable = ops_cp_enable_charge,
 	.cp_get_enabled = ops_cp_get_charge_enable,
@@ -2285,7 +2251,6 @@ static struct platform_class_cp_ops sc8581_chg_ops = {
 	.cp_set_mode = ops_cp_set_mode,
 	.cp_set_revchg = ops_cp_set_revchg,
 	.cp_set_adjustadble_timeout = ops_cp_set_adjustadble_timeout,
-	.cp_set_default_mode = ops_cp_set_default_mode,
 	.cp_get_mode = ops_cp_get_mode,
 	.cp_device_init = ops_cp_device_init,
 	.cp_enable_adc = ops_cp_enable_adc,
@@ -2310,7 +2275,6 @@ static struct platform_class_cp_ops sc8581_chg_ops = {
 	.cp_set_qb = ops_cp_enable_qb,
 	.cp_set_pmid2outuvp_th = ops_cp_set_pmid2outuvp_th,
 	.cp_set_rcp = ops_cp_set_rcp,
-	.cp_check_iic_ok = ops_cp_check_iic_ok,
 };
 
 static void sc8581_irq_handler(struct work_struct *work)
