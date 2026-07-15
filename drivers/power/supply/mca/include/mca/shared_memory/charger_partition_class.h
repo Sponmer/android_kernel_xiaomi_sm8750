@@ -62,6 +62,16 @@ typedef struct {
 	u32 reserved;
 } charger_partition_info_2;
 
+#define CHARGER_PARTITION_BATT_SN_LENGTH 32
+
+/* Stock INFO_1 extension; keep the existing 32-byte control view unchanged. */
+struct charger_partition_batt_info_1 {
+	charger_partition_info_1 control;
+	u16 batt_safe_vlim;
+	u16 batt_safe_ilim;
+	u8 batt_emerg_sn[CHARGER_PARTITION_BATT_SN_LENGTH];
+};
+
 int charger_partition_alloc(u8 charger_partition_host_type,
 			    u8 charger_partition_info_type, uint32_t size);
 int charger_partition_dealloc(u8 charger_partition_host_type,
@@ -81,5 +91,20 @@ int charger_partition_write_memory_test(int val);
 int charger_partition_read_soc_limit(int *val);
 int charger_partition_write_soc_limit(int val);
 int charger_partition_get_mishow(bool *mishow);
+
+int charger_partition_read_ocd_count(u32 *ocd0, u32 *ocd1);
+int charger_partition_write_ocd_count(u32 ocd0, u32 ocd1);
+int charger_partition_read_cuv_count(u32 *cuv0, u32 *cuv1);
+int charger_partition_write_cuv_count(u32 cuv0, u32 cuv1);
+int charger_partition_read_hscd_count(u32 *hscd);
+int charger_partition_write_hcsd_count(u32 hscd);
+
+int charger_partition_read_batt_safe_vlim(int *val);
+int charger_partition_write_batt_safe_vlim(int val);
+int charger_partition_read_batt_safe_ilim(int *val);
+int charger_partition_write_batt_safe_ilim(int val);
+/* Caller supplies 32 raw bytes; these interfaces do not add a terminator. */
+int charger_partition_read_batt_emerg_sn(u8 *sn);
+int charger_partition_write_batt_emerg_sn(const u8 *sn);
 
 #endif /* _MCA_SHARED_MEMORY_CHARGER_PARTITION_CLASS_H_ */
