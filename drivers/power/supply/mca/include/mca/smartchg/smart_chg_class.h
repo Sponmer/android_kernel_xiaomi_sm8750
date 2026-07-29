@@ -2,6 +2,8 @@
 #define _MCA_SMARTCHG_SMART_CHG_CLASS_H_
 
 #include <linux/types.h>
+#include <linux/mutex.h>
+#include <linux/sched.h>
 
 /*
  * BASP (battery aging safety/spec) blob layout, parsed by mca_smart_charge.c
@@ -53,6 +55,35 @@ struct smart_basp_header {
 	u32 wls_normal_size;
 };
 
+/* Status callbacks may reenter the table reader on the owning task. */
+struct mca_baa_guard {
+	struct mutex lock;
+	struct task_struct *owner;
+};
+
+static inline void mca_baa_guard_init(struct mca_baa_guard *guard)
+{
+	mutex_init(&guard->lock);
+	guard->owner = NULL;
+}
+
+static inline bool mca_baa_guard_lock(struct mca_baa_guard *guard)
+{
+	if (READ_ONCE(guard->owner) == current)
+		return false;
+	mutex_lock(&guard->lock);
+	WRITE_ONCE(guard->owner, current);
+	return true;
+}
+
+static inline void mca_baa_guard_unlock(struct mca_baa_guard *guard, bool locked)
+{
+	if (!locked)
+		return;
+	WRITE_ONCE(guard->owner, NULL);
+	mutex_unlock(&guard->lock);
+}
+
 enum mca_smartchg_if_chg_type {
 	MCA_SMARTCHG_IF_CHG_TYPE_BUCK = 0,
 	MCA_SMARTCHG_IF_CHG_TYPE_QC,
@@ -75,8 +106,18 @@ struct mca_smartchg_if_ops {
 	int (*set_wls_super_sts)(void *data, int en);
 	int (*update_baa_para)(void *data, char *baa_para, int ffc_size,
 			       int normal_size);
+	/* Prepare holds the table guard; commit cannot allocate or fail. */
+	void *(*prepare_baa_para)(void *data, char *para, int ffc, int normal);
+	void (*commit_baa_para)(void *data, void *plan);
+	void (*finish_baa_para)(void *data, void *plan, bool committed);
 };
 
+/*
+ * Registration and unregistration may sleep; call outside provider callbacks
+ * without locks needed by them. Registration copies ops. Unregister drains
+ * callbacks and complete BAA transactions and requires matching owner data.
+ */
+int mca_smartchg_if_ops_unregister(unsigned int type, void *data);
 int mca_smartchg_if_ops_register(struct mca_smartchg_if_ops *ops);
 void mca_smartchg_set_scene(int scene);
 int mca_smartchg_get_scene(void);

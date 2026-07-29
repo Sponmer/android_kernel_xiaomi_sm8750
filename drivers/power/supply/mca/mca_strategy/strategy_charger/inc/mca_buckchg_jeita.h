@@ -19,6 +19,8 @@
 #ifndef __MCA_BUCKCHG_JEITA_H__
 #define __MCA_BUCKCHG_JEITA_H__
 
+#include <mca/smartchg/smart_chg_class.h>
+
 #define MCA_BUCKCHG_JEITA_INIT_VOTER_INTERVAL 1000
 #define MCA_BUCKCHG_JEITA_UPDATE_FAST_INTERVAL 5000
 #define MCA_BUCKCHG_JEITA_UPDATE_NORMAL_INTERVAL 3000
@@ -87,6 +89,7 @@ struct mca_buck_jeita_smartchg_data {
 };
 
 struct mca_buckchg_jeita_dev {
+	struct mca_baa_guard baa_guard;
 	struct device *dev;
 	int online;
 	int voter_ok;

@@ -82,7 +82,7 @@ static int mca_buckchg_jeita_get_curr(struct mca_buckchg_jeita_data *jeita_data,
 	return min_cur;
 }
 
-#define ABNORMAL_BATT_FV_MAX 4200
+#define ABNORMAL_BATT_FV_MAX 4150
 #define JEITA_HOT_RECHARGE_VBAT_HYS 150
 
 static void mca_buckchg_base_jeita_update(struct mca_buckchg_jeita_dev *info)
@@ -394,7 +394,7 @@ static void mca_buckchg_flip_jeita_update(struct mca_buckchg_jeita_dev *info)
 		mca_vote(info->flip_fcc_voter, "jeita", true, chg_curr);
 	}
 }
-static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
+static void mca_buckchg_jeita_update_baa_locked(struct mca_buckchg_jeita_dev *info)
 {
 	int temp = 0;
 	int i, ret;
@@ -543,6 +543,7 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 	}
 
 	vterm = jeita_data->vterm;
+	info->vfloat = vterm;
 
 	if (vterm > ABNORMAL_BATT_FV_MAX) {
 		vterm -= info->smartchg_data.delta_fv;
@@ -587,6 +588,9 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 				 jeita_data->iterm);
 	}
 
+	if (data_change && info->support_dynamic_fv)
+		strategy_class_fg_set_dynamic_fv(vterm);
+
 	if (!fastcharge_mode && info->base_flip_same) {
 		info->cold_zone =
 			(info->proc_data.cur_jeita_index == JEITA_COLD_ZONE_INDEX);
@@ -595,6 +599,19 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 			info->proc_data.cur_jeita_index, last_chg_curr,
 			info->cold_zone);
 	}
+}
+
+static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
+{
+	bool locked;
+
+	if (!info)
+		mca_buckchg_jeita_update_baa_locked(info);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	mca_buckchg_jeita_update_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
 }
 
 static int mca_buckchg_jeita_flip_charge_limit(struct mca_votable *votable,
@@ -635,7 +652,7 @@ static void mca_buckchg_jeita_init_voter(struct mca_buckchg_jeita_dev *info)
 	info->voter_ok = 1;
 }
 
-static void mca_buckchg_jeita_monitor_work(struct work_struct *work)
+static void mca_buckchg_jeita_monitor_work_baa_locked(struct work_struct *work)
 {
 	int interval = MCA_BUCKCHG_JEITA_UPDATE_NORMAL_INTERVAL;
 	struct mca_buckchg_jeita_dev *info = container_of(
@@ -661,6 +678,21 @@ static void mca_buckchg_jeita_monitor_work(struct work_struct *work)
 	}
 out:
 	schedule_delayed_work(&info->monitor_work, msecs_to_jiffies(interval));
+}
+
+static void mca_buckchg_jeita_monitor_work(struct work_struct *work)
+{
+	struct mca_buckchg_jeita_dev *info = container_of(
+		work, struct mca_buckchg_jeita_dev, monitor_work.work);
+	bool locked;
+
+	if (!info)
+		mca_buckchg_jeita_monitor_work_baa_locked(work);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	mca_buckchg_jeita_monitor_work_baa_locked(work);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
 }
 
 static int
@@ -940,6 +972,9 @@ static int mca_buckchg_jeita_parse_dt(struct mca_buckchg_jeita_dev *info)
 		return -1;
 	}
 
+	info->support_dynamic_fv =
+		of_property_read_bool(node, "support-dynamic-fv");
+
 	info->has_tmp_batt_para =
 		of_property_read_bool(node, "has-tmp-batt-para");
 	if (info->has_tmp_batt_para) {
@@ -1013,7 +1048,7 @@ static int mca_buckchg_jeita_process_event(int event, int value, void *data)
 }
 
 static int
-mca_strategy_buckchg_jeita_get_normal_vterm(struct mca_buckchg_jeita_dev *info)
+mca_strategy_buckchg_jeita_get_normal_vterm_baa_locked(struct mca_buckchg_jeita_dev *info)
 {
 	int cur_normal_vterm = 0, temp = 0;
 	int ret, i;
@@ -1043,7 +1078,21 @@ mca_strategy_buckchg_jeita_get_normal_vterm(struct mca_buckchg_jeita_dev *info)
 }
 
 static int
-mca_strategy_buckchg_jeita_get_ffc_iterm(struct mca_buckchg_jeita_dev *info)
+mca_strategy_buckchg_jeita_get_normal_vterm(struct mca_buckchg_jeita_dev *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_strategy_buckchg_jeita_get_normal_vterm_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_strategy_buckchg_jeita_get_normal_vterm_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
+static int
+mca_strategy_buckchg_jeita_get_ffc_iterm_baa_locked(struct mca_buckchg_jeita_dev *info)
 {
 	int cur_ffc_itrem = 0, temp = 0;
 	int ret, i;
@@ -1073,7 +1122,21 @@ mca_strategy_buckchg_jeita_get_ffc_iterm(struct mca_buckchg_jeita_dev *info)
 }
 
 static int
-mca_strategy_buckchg_jeita_get_ffc_vterm(struct mca_buckchg_jeita_dev *info)
+mca_strategy_buckchg_jeita_get_ffc_iterm(struct mca_buckchg_jeita_dev *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_strategy_buckchg_jeita_get_ffc_iterm_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_strategy_buckchg_jeita_get_ffc_iterm_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
+static int
+mca_strategy_buckchg_jeita_get_ffc_vterm_baa_locked(struct mca_buckchg_jeita_dev *info)
 {
 	int cur_ffc_vterm = 0, temp = 0;
 	int ret, i;
@@ -1102,7 +1165,21 @@ mca_strategy_buckchg_jeita_get_ffc_vterm(struct mca_buckchg_jeita_dev *info)
 	return cur_ffc_vterm;
 }
 
-static int mca_strategy_buckchg_jeita_get_status(int status, void *value,
+static int
+mca_strategy_buckchg_jeita_get_ffc_vterm(struct mca_buckchg_jeita_dev *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_strategy_buckchg_jeita_get_ffc_vterm_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_strategy_buckchg_jeita_get_ffc_vterm_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
+static int mca_strategy_buckchg_jeita_get_status_baa_locked(int status, void *value,
 						 void *data)
 {
 	struct mca_buckchg_jeita_dev *info =
@@ -1119,11 +1196,11 @@ static int mca_strategy_buckchg_jeita_get_status(int status, void *value,
 	case STRATEGY_STATUS_TYPE_JEITA_NORMAL_VTERM:
 		*cur_val = mca_strategy_buckchg_jeita_get_normal_vterm(info);
 		break;
-	case STRATEGY_STATUS_TYPE_JEITA_FFC_SIZE:
-		*cur_val = info->jeita_para.fcc_size;
-		break;
 	case STRATEGY_STATUS_TYPE_JEITA_FFC_VTERM:
 		*cur_val = mca_strategy_buckchg_jeita_get_ffc_vterm(info);
+		break;
+	case STRATEGY_STATUS_TYPE_JEITA_VFLOAT:
+		*cur_val = info->vfloat;
 		break;
 	case STRATEGY_STATUS_TYPE_JEITA_COLD_ZONE:
 		*cur_val = info->cold_zone;
@@ -1133,6 +1210,21 @@ static int mca_strategy_buckchg_jeita_get_status(int status, void *value,
 	}
 
 	return 0;
+}
+
+static int mca_strategy_buckchg_jeita_get_status(int status, void *value,
+						 void *data)
+{
+	struct mca_buckchg_jeita_dev *info = data;
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_strategy_buckchg_jeita_get_status_baa_locked(status, value, data);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_strategy_buckchg_jeita_get_status_baa_locked(status, value, data);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 static int mca_jeita_smartchg_delta_fv_callback(void *data,
@@ -1176,56 +1268,91 @@ static int mca_buckchg_jeita_smartchg_baa_update_jeita_data(
 	return 0;
 }
 
-static int mca_buckchg_jeita_smartchg_update_baa_para(void *data,
-						      char *baa_para,
-						      int ffc_size,
-						      int normal_size)
+struct mca_baa_jeita_plan {
+	int ffc;
+	int count;
+	struct smart_batt_jeita_term_para items[];
+};
+
+static void jeita_baa_finish(void *data, void *opaque, bool committed)
 {
-	struct mca_buckchg_jeita_dev *info =
-		(struct mca_buckchg_jeita_dev *)data;
-	struct smart_batt_jeita_term_para *jeita_term_para = NULL;
-	int offset = 0;
-	int index = 0;
+	struct mca_buckchg_jeita_dev *info = data;
 
-	if (!data || !baa_para) {
-		mca_log_err("data or baa_para is NULL\n");
-		return -1;
+	kfree(opaque);
+	mca_baa_guard_unlock(&info->baa_guard, true);
+}
+
+static void *jeita_baa_prepare(void *data, char *para, int ffc, int normal)
+{
+	struct mca_buckchg_jeita_dev *info = data;
+	struct mca_baa_jeita_plan *plan;
+	struct mca_buckchg_jeita_data *target;
+	int count, i, index, limit;
+
+	if (!info || !para || ffc < 0 || normal < 0 ||
+	    ffc > 204 || normal > 204 - ffc || (!ffc && !normal))
+		return ERR_PTR(-EINVAL);
+	if (!mca_baa_guard_lock(&info->baa_guard))
+		return ERR_PTR(-EDEADLK);
+	count = ffc + normal;
+	plan = kzalloc(struct_size(plan, items, count), GFP_KERNEL);
+	if (!plan) {
+		mca_baa_guard_unlock(&info->baa_guard, true);
+		return ERR_PTR(-ENOMEM);
 	}
-
-	// update ffc jeita para
-	jeita_term_para = (struct smart_batt_jeita_term_para *)baa_para;
-	for (int i = 0; i < ffc_size; i++) {
-		index = jeita_term_para[i].t_range.idx;
-		if (index < 0 || index >= info->jeita_para.fcc_size) {
-			mca_log_err(
-				"jeita_para.fcc_size: %d, invalid idx: %d\n",
-				info->jeita_para.fcc_size, index);
-		} else {
-			mca_buckchg_jeita_smartchg_baa_update_jeita_data(
-				&(info->jeita_para.jeita_ffc_data[index]),
-				&(jeita_term_para[i]));
-		}
+	plan->ffc = ffc;
+	plan->count = count;
+	memcpy(plan->items, para, count * sizeof(*plan->items));
+	for (i = 0; i < count; i++) {
+		index = plan->items[i].t_range.idx;
+		limit = i < ffc ? info->jeita_para.fcc_size : info->jeita_para.size;
+		target = i < ffc ? info->jeita_para.jeita_ffc_data :
+			info->jeita_para.jeita_data;
+		if (index < 0 || index >= limit || !target)
+			goto fail;
+		if (target[index].volt_para.size < 0 ||
+		    (target[index].volt_para.size && !target[index].volt_para.volt_data))
+			goto fail;
 	}
+	return plan;
+fail:
+	jeita_baa_finish(info, plan, false);
+	return ERR_PTR(-EINVAL);
+}
 
-	// update normal jeita para
-	offset = ffc_size * sizeof(struct smart_batt_jeita_term_para);
-	jeita_term_para =
-		(struct smart_batt_jeita_term_para *)(baa_para + offset);
-	for (int i = 0; i < normal_size; i++) {
-		index = jeita_term_para[i].t_range.idx;
-		if (index < 0 || index >= info->jeita_para.size) {
-			mca_log_err("jeita_para.size: %d, invalid idx: %d\n",
-				    info->jeita_para.size, index);
-		} else {
-			mca_buckchg_jeita_smartchg_baa_update_jeita_data(
-				&(info->jeita_para.jeita_data[index]),
-				&(jeita_term_para[i]));
-		}
+static void jeita_baa_commit(void *data, void *opaque)
+{
+	struct mca_buckchg_jeita_dev *info = data;
+	struct mca_baa_jeita_plan *plan = opaque;
+	struct mca_buckchg_jeita_data *target;
+	int i;
+
+	for (i = 0; i < plan->count; i++) {
+		target = i < plan->ffc ? info->jeita_para.jeita_ffc_data :
+			info->jeita_para.jeita_data;
+		mca_buckchg_jeita_smartchg_baa_update_jeita_data(
+			&target[plan->items[i].t_range.idx], &plan->items[i]);
 	}
-
 	info->baacfg_update = true;
+}
+
+static int mca_buckchg_jeita_smartchg_update_baa_para(void *data, char *para,
+						   int ffc, int normal)
+{
+	void *plan;
+
+	if (!data || !para)
+		return -EINVAL;
+	if (!ffc && !normal)
+		return 0;
+	plan = jeita_baa_prepare(data, para, ffc, normal);
+	if (IS_ERR(plan))
+		return PTR_ERR(plan);
+	jeita_baa_commit(data, plan);
+	jeita_baa_finish(data, plan, true);
 	return 0;
 }
+
 
 static struct mca_smartchg_if_ops g_jeita_smartchg_if_ops = {
 	.type = MCA_SMARTCHG_IF_CHG_TYPE_JEITA,
@@ -1233,6 +1360,9 @@ static struct mca_smartchg_if_ops g_jeita_smartchg_if_ops = {
 	.set_delta_fv = mca_jeita_smartchg_delta_fv_callback,
 	.set_delta_ichg = NULL,
 	.update_baa_para = mca_buckchg_jeita_smartchg_update_baa_para,
+	.prepare_baa_para = jeita_baa_prepare,
+	.commit_baa_para = jeita_baa_commit,
+	.finish_baa_para = jeita_baa_finish,
 };
 
 static int mca_buckchg_jeita_probe(struct platform_device *pdev)
@@ -1245,6 +1375,7 @@ static int mca_buckchg_jeita_probe(struct platform_device *pdev)
 	if (!info)
 		return -ENOMEM;
 
+	mca_baa_guard_init(&info->baa_guard);
 	info->dev = &pdev->dev;
 	ret = mca_buckchg_jeita_parse_dt(info);
 	if (ret) {
@@ -1292,6 +1423,9 @@ static int mca_buckchg_jeita_probe(struct platform_device *pdev)
 
 static int mca_buckchg_jeita_remove(struct platform_device *pdev)
 {
+	void *info = platform_get_drvdata(pdev);
+
+	mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_JEITA, info);
 	return 0;
 }
 
