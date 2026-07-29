@@ -278,6 +278,7 @@ enum bq_fg_mac_cmd {
 	FG_MAC_CMD_DCR_SLOPE	= 0x10A0,
 	FG_MAC_CMD_CSD		= 0x10A2,
 	FG_MAC_CMD_CLEAR_COUNT_DATA = 0x1054,
+	FG_MAC_CMD_FORCE_SIM_SOH = 0x1056,
 	FG_MAC_CMD_MIXDATARECORD1 = 0x2001,
 	FG_MAC_CMD_RA_TABLE	= 0x40C0,
 	FG_MAC_CMD_FEATURE_INFO = 0x40E0,
@@ -467,6 +468,7 @@ struct bq_fg_chip {
 	bool	ignore_digest_for_debug;
 	bool	old_hw;
 	bool fg_error;
+	bool enable_fcc_default;
 
 	struct cold_thermal *cold_thermal_seq;
 	int	cold_thermal_len;
