@@ -20,6 +20,8 @@
 #ifndef __MCA_QUICK_WIRELESS_H__
 #define __MCA_QUICK_WIRELESS_H__
 
+#include <mca/smartchg/smart_chg_class.h>
+
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -318,6 +320,7 @@ struct mca_wireless_quick_charge_smartchg_data {
 };
 
 struct mca_wireless_quick_charge_info {
+	struct mca_baa_guard baa_guard;
 	struct device *dev;
 	struct mca_votable *input_limit_voter;
 	struct mca_votable *charge_limit_voter;
@@ -350,6 +353,7 @@ struct mca_wireless_quick_charge_info {
 	int support_cp_num_switch;
 	int try_single_cp_fcc;
 	int max_rx_vout_request;
+	int sw_cv_taper_reduce_cv;
 	int has_gbl_batt_para;
 	int support_hall;
 	bool support_base_flip;

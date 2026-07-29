@@ -75,7 +75,7 @@ static int mca_wireless_quick_charge_parse_batt_info(
 static const int batt_para_cc_thr_list[] = { 0, 50, 100, 150, 300, 800 };
 
 static void
-update_batt_para(struct mca_wireless_quick_charge_info *info)
+update_batt_para_baa_locked(struct mca_wireless_quick_charge_info *info)
 {
 	static int curr_batt_index[FG_SITE_MAX];
 	static int last_batt_index[FG_SITE_MAX];
@@ -108,6 +108,20 @@ update_batt_para(struct mca_wireless_quick_charge_info *info)
 	mca_log_err(
 		"base_flip_cc, curr_batt_index_master:%d, curr_batt_index_slave:%d\n",
 		curr_batt_index[FG_IC_MASTER], curr_batt_index[FG_IC_SLAVE]);
+}
+
+static void
+update_batt_para(struct mca_wireless_quick_charge_info *info)
+{
+	bool locked;
+
+	if (!info)
+		update_batt_para_baa_locked(info);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	update_batt_para_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
 }
 
 static void mca_wireless_quick_charge_icl_setting(
@@ -304,7 +318,7 @@ static int mca_wireless_quick_charge_update_ibus(
 
 #define OVER_VOLATGE_COUNT 3
 #define OVER_VOLATGE_DEC_FCC_MA 1000
-static int mca_wireless_quick_charge_get_secure_cur(
+static int mca_wireless_quick_charge_get_secure_cur_baa_locked(
 	struct mca_wireless_quick_charge_info *info)
 {
 	int vbat = info->proc_data.vbat[FG_IC_MASTER];
@@ -342,110 +356,156 @@ static int mca_wireless_quick_charge_get_secure_cur(
 	return secure_cur;
 }
 
-static int mca_wireless_quick_charge_smartchg_baa_update_volt_info(
-	struct mca_wireless_quick_charge_temp_para_info *qc_temp_para,
-	struct smart_batt_spec *pbatt_spec)
+static int mca_wireless_quick_charge_get_secure_cur(
+	struct mca_wireless_quick_charge_info *info)
 {
-	struct mca_wireless_quick_charge_volt_para_info *volt_info = NULL;
-	struct mca_wireless_quick_charge_volt_para *old_volt_para = NULL,
-						   *new_volt_para = NULL;
+	bool locked;
+	int result;
 
-	if (pbatt_spec->ffc)
-		volt_info = &qc_temp_para->volt_ffc_info;
-	else
-		volt_info = &qc_temp_para->volt_info;
-
-	mca_log_info(
-		"wireless para type: %d, ffc: %d, idx: %d, size: %d => %d, temp: %d:%d => %d:%d\n",
-		pbatt_spec->type, pbatt_spec->ffc, pbatt_spec->t_range.idx,
-		volt_info->volt_para_size, pbatt_spec->step_size,
-		qc_temp_para->temp_para.temp_low,
-		qc_temp_para->temp_para.temp_high, pbatt_spec->t_range.min,
-		pbatt_spec->t_range.max);
-
-	new_volt_para = kcalloc(pbatt_spec->step_size, sizeof(*new_volt_para),
-				GFP_KERNEL);
-	if (!new_volt_para) {
-		mca_log_err("volt para no mem\n");
-		return -ENOMEM;
-	}
-
-	for (int i = 0; i < volt_info->volt_para_size; i++) {
-		mca_log_debug(
-			"volt_para[%d] voltage: %d, current_max: %d, current_min: %d\n",
-			i, volt_info->volt_para[i].voltage,
-			volt_info->volt_para[i].current_max,
-			volt_info->volt_para[i].current_min);
-	}
-
-	for (int i = 0; i < pbatt_spec->step_size; i++) {
-		new_volt_para[i].voltage = pbatt_spec->steps[i].mv;
-		new_volt_para[i].current_max = pbatt_spec->steps[i].ma_h;
-		new_volt_para[i].current_min = pbatt_spec->steps[i].ma_l;
-		mca_log_info(
-			"new_volt_para[%d] voltage: %d, current_max: %d, current_min: %d\n",
-			i, new_volt_para[i].voltage,
-			new_volt_para[i].current_max,
-			new_volt_para[i].current_min);
-	}
-
-	old_volt_para = volt_info->volt_para;
-	volt_info->volt_para = new_volt_para;
-	volt_info->volt_para_size = pbatt_spec->step_size;
-	kfree(old_volt_para);
-
-	return 0;
+	if (!info)
+		return mca_wireless_quick_charge_get_secure_cur_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_wireless_quick_charge_get_secure_cur_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
-#define MCA_QUICK_CHARGE_MAX_VOLT_STEP_SIZE 8
-static int mca_wireless_quick_charge_smartchg_update_baa_para(void *data,
-							      char *baa_para,
-							      int ffc_size,
-							      int normal_size)
+struct mca_baa_curve_entry {
+	struct mca_wireless_quick_charge_volt_para_info *target;
+	struct mca_wireless_quick_charge_volt_para *new_curve;
+	struct mca_wireless_quick_charge_volt_para *old_curve;
+	int *new_stage;
+	int *old_stage;
+	int count;
+};
+
+struct mca_baa_curve_plan {
+	int count;
+	struct mca_baa_curve_entry entries[];
+};
+
+static void mca_wireless_quick_charge_smartchg_baa_finish(void *data, void *opaque, bool committed)
 {
-	struct mca_wireless_quick_charge_info *info =
-		(struct mca_wireless_quick_charge_info *)data;
-	struct smart_batt_spec *pbatt_spec = NULL;
-	struct smart_batt_spec_curve
-		curve[MCA_QUICK_CHARGE_MAX_VOLT_STEP_SIZE] = { 0 };
-	int offset = 0;
+	struct mca_wireless_quick_charge_info *info = data;
+	struct mca_baa_curve_plan *plan = opaque;
+	int i;
 
-	if (!data || !baa_para) {
-		mca_log_err("data or baa_para is NULL\n");
-		return -1;
+	for (i = 0; i < plan->count; i++) {
+		kfree(committed ? plan->entries[i].old_curve : plan->entries[i].new_curve);
+		kfree(committed ? plan->entries[i].old_stage : plan->entries[i].new_stage);
 	}
+	kfree(plan);
+	mca_baa_guard_unlock(&info->baa_guard, true);
+}
 
-	for (int i = 0; i < ffc_size + normal_size; i++) {
-		pbatt_spec = (struct smart_batt_spec *)(baa_para + offset);
+static void *mca_wireless_quick_charge_smartchg_baa_prepare(void *data, char *para,
+				       int ffc, int normal)
+{
+	struct mca_wireless_quick_charge_info *info = data;
+	struct mca_baa_curve_plan *plan;
+	struct smart_batt_spec spec;
+	struct smart_batt_spec_curve curve;
+	struct mca_wireless_quick_charge_temp_para_info *temp;
+	struct mca_baa_curve_entry *entry;
+	size_t offset = 0;
+	int count, i, j, ret = -EINVAL;
+
+	if (!info || !para || ffc < 0 || normal < 0 ||
+	    ffc > 113 || normal > 113 - ffc || (!ffc && !normal))
+		return ERR_PTR(-EINVAL);
+	count = ffc + normal;
+	if (!mca_baa_guard_lock(&info->baa_guard))
+		return ERR_PTR(-EDEADLK);
+	plan = kzalloc(struct_size(plan, entries, count), GFP_KERNEL);
+	if (!plan) {
+		mca_baa_guard_unlock(&info->baa_guard, true);
+		return ERR_PTR(-ENOMEM);
+	}
+	plan->count = count;
+	for (i = 0; i < count; i++) {
+		memcpy(&spec, para + offset, offsetof(struct smart_batt_spec, steps));
 		offset += offsetof(struct smart_batt_spec, steps);
-
-		memset(curve, 0, sizeof(curve));
-		memcpy(curve, baa_para + offset,
-		       pbatt_spec->step_size *
-			       sizeof(struct smart_batt_spec_curve));
-		pbatt_spec->steps = curve;
-		offset += pbatt_spec->step_size *
-			  sizeof(struct smart_batt_spec_curve);
-
-		if (pbatt_spec->t_range.idx < 0 ||
-		    pbatt_spec->t_range.idx >=
-			    info->batt_para[FG_IC_MASTER].temp_para_size) {
-			mca_log_err(
-				"temp_para_size: %d, temp_range.idx: %d is invalid\n",
-				pbatt_spec->t_range.idx >=
-					info->batt_para[FG_IC_MASTER]
-						.temp_para_size,
-				pbatt_spec->t_range.idx);
-		} else {
-			mca_wireless_quick_charge_smartchg_baa_update_volt_info(
-				&(info->batt_para[FG_IC_MASTER]
-					  .temp_info[pbatt_spec->t_range.idx]),
-				pbatt_spec);
+		if (!spec.step_size || spec.step_size > 8 || spec.t_range.idx < 0 ||
+		    spec.t_range.idx >= info->batt_para[FG_IC_MASTER].temp_para_size)
+			goto fail;
+		temp = &info->batt_para[FG_IC_MASTER].temp_info[spec.t_range.idx];
+		entry = &plan->entries[i];
+		entry->target = spec.ffc ? &temp->volt_ffc_info : &temp->volt_info;
+		for (j = 0; j < i; j++)
+			if (plan->entries[j].target == entry->target)
+				goto fail;
+		entry->count = spec.step_size;
+		if (entry->target->volt_para_size < 0 ||
+		    (entry->target->volt_para_size && !entry->target->volt_para))
+			goto fail;
+		entry->old_curve = entry->target->volt_para;
+		entry->old_stage = entry->target->stage_para;
+		entry->new_curve = kcalloc(entry->count, sizeof(*entry->new_curve), GFP_KERNEL);
+		if (!entry->new_curve) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+		if (entry->old_stage) {
+			entry->new_stage = kcalloc(entry->count * 2, sizeof(int), GFP_KERNEL);
+			if (!entry->new_stage) {
+				ret = -ENOMEM;
+				goto fail;
+			}
+			memcpy(entry->new_stage, entry->old_stage,
+			       min(entry->count, entry->target->volt_para_size) *
+			       2 * sizeof(int));
+		}
+		for (j = 0; j < entry->count; j++) {
+			memcpy(&curve, para + offset, sizeof(curve));
+			offset += sizeof(curve);
+			entry->new_curve[j].voltage = curve.mv;
+			entry->new_curve[j].current_max = curve.ma_h;
+			entry->new_curve[j].current_min = curve.ma_l;
 		}
 	}
+	return plan;
+fail:
+	mca_wireless_quick_charge_smartchg_baa_finish(info, plan, false);
+	return ERR_PTR(ret);
+}
 
+static void mca_wireless_quick_charge_smartchg_baa_commit(void *data, void *opaque)
+{
+	struct mca_wireless_quick_charge_info *info = data;
+	struct mca_baa_curve_plan *plan = opaque;
+	struct mca_baa_curve_entry *entry;
+	int i, role;
+
+	for (i = 0; i < plan->count; i++) {
+		entry = &plan->entries[i];
+		entry->target->volt_para = entry->new_curve;
+		entry->target->stage_para = entry->new_stage;
+		entry->target->volt_para_size = entry->count;
+		for (role = 0; role < FG_IC_MAX; role++)
+			if (info->proc_data.cur_volt_para[role] == entry->target)
+				info->proc_data.cur_stage[role] = clamp(
+					info->proc_data.cur_stage[role], 0,
+					entry->count * 2 - 1);
+	}
+}
+
+static int mca_wireless_quick_charge_smartchg_update_baa_para(void *data, char *para,
+				      int ffc, int normal)
+{
+	void *plan;
+
+	if (!data || !para)
+		return -EINVAL;
+	if (!ffc && !normal)
+		return 0;
+	plan = mca_wireless_quick_charge_smartchg_baa_prepare(data, para, ffc, normal);
+	if (IS_ERR(plan))
+		return PTR_ERR(plan);
+	mca_wireless_quick_charge_smartchg_baa_commit(data, plan);
+	mca_wireless_quick_charge_smartchg_baa_finish(data, plan, true);
 	return 0;
 }
+
 
 static void mca_wireless_quick_change_bridge(
 	struct mca_wireless_quick_charge_info *info, unsigned int mode);
@@ -533,7 +593,7 @@ static void mca_wireless_quick_charge_stop_charging(
 #define BELOW_CURRENT_COUNT 3
 #define BASE_FCC_MA_HYS 100
 #define BASE_BELOW_FCC_MA_HYS 500
-static int mca_wireless_quick_get_parallel_volt_para(
+static int mca_wireless_quick_get_parallel_volt_para_baa_locked(
 	struct mca_wireless_quick_charge_info *info, int fg_index)
 {
 	struct mca_wireless_quick_charge_batt_para_info *base_flip_para =
@@ -571,7 +631,21 @@ static int mca_wireless_quick_get_parallel_volt_para(
 	return ret;
 }
 
-static int mca_wireless_quick_charger_get_base_limit_cur(
+static int mca_wireless_quick_get_parallel_volt_para(
+	struct mca_wireless_quick_charge_info *info, int fg_index)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_wireless_quick_get_parallel_volt_para_baa_locked(info, fg_index);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_wireless_quick_get_parallel_volt_para_baa_locked(info, fg_index);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
+static int mca_wireless_quick_charger_get_base_limit_cur_baa_locked(
 	struct mca_wireless_quick_charge_info *info, int cur_max)
 {
 	struct mca_wireless_quick_charge_process_data *proc_data =
@@ -608,7 +682,21 @@ static int mca_wireless_quick_charger_get_base_limit_cur(
 	return final_curr;
 }
 
-static int mca_wireless_quick_charger_set_flip_cur(
+static int mca_wireless_quick_charger_get_base_limit_cur(
+	struct mca_wireless_quick_charge_info *info, int cur_max)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_wireless_quick_charger_get_base_limit_cur_baa_locked(info, cur_max);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_wireless_quick_charger_get_base_limit_cur_baa_locked(info, cur_max);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
+static int mca_wireless_quick_charger_set_flip_cur_baa_locked(
 	struct mca_wireless_quick_charge_info *info)
 {
 	struct mca_wireless_quick_charge_process_data *proc_data =
@@ -629,7 +717,21 @@ static int mca_wireless_quick_charger_set_flip_cur(
 	return 0;
 }
 
-static int mca_wireless_quick_charge_select_max_ibat(
+static int mca_wireless_quick_charger_set_flip_cur(
+	struct mca_wireless_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_wireless_quick_charger_set_flip_cur_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_wireless_quick_charger_set_flip_cur_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
+static int mca_wireless_quick_charge_select_max_ibat_baa_locked(
 	struct mca_wireless_quick_charge_info *info)
 {
 	int cur_stage = info->proc_data.cur_stage[FG_IC_MASTER];
@@ -704,6 +806,20 @@ static int mca_wireless_quick_charge_select_max_ibat(
 	return cur_max;
 }
 
+static int mca_wireless_quick_charge_select_max_ibat(
+	struct mca_wireless_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_wireless_quick_charge_select_max_ibat_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_wireless_quick_charge_select_max_ibat_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
 static void mca_wireless_quick_charge_exit_charging(
 	struct mca_wireless_quick_charge_info *info)
 {
@@ -722,6 +838,9 @@ static int mca_wireless_quick_charge_process_event(int event, int value,
 
 	mca_log_info("receive event %d, value %d\n", event, value);
 	switch (event) {
+	case MCA_EVENT_BATT_EMERG:
+		mca_vote(info->chg_disable_voter, "batt_emerg", true, 1);
+		break;
 	case MCA_EVENT_WIRELESS_CONNECT:
 		info->online = 1;
 		if (info->support_base_flip)
@@ -1200,7 +1319,7 @@ out:
 	return ret;
 }
 
-static void mca_wireless_quick_charge_select_stage(
+static void mca_wireless_quick_charge_select_stage_baa_locked(
 	struct mca_wireless_quick_charge_info *info)
 {
 	int i = 0;
@@ -1310,6 +1429,20 @@ static void mca_wireless_quick_charge_select_stage(
 	}
 }
 
+static void mca_wireless_quick_charge_select_stage(
+	struct mca_wireless_quick_charge_info *info)
+{
+	bool locked;
+
+	if (!info)
+		mca_wireless_quick_charge_select_stage_baa_locked(info);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	mca_wireless_quick_charge_select_stage_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+}
+
 static int
 mca_wireless_quick_charge_select_cp(struct mca_wireless_quick_charge_info *info)
 {
@@ -1331,7 +1464,7 @@ mca_wireless_quick_charge_select_cp(struct mca_wireless_quick_charge_info *info)
 	return -1;
 }
 
-static int mca_wireless_quick_charge_can_tbat_do_charge(
+static int mca_wireless_quick_charge_can_tbat_do_charge_baa_locked(
 	unsigned int role, struct mca_wireless_quick_charge_info *info,
 	bool init)
 {
@@ -1442,6 +1575,21 @@ static int mca_wireless_quick_charge_can_tbat_do_charge(
 		     temp_para->max_current, info->proc_data.temp_max_fv[role]);
 
 	return 0;
+}
+
+static int mca_wireless_quick_charge_can_tbat_do_charge(
+	unsigned int role, struct mca_wireless_quick_charge_info *info,
+	bool init)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_wireless_quick_charge_can_tbat_do_charge_baa_locked(role, info, init);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_wireless_quick_charge_can_tbat_do_charge_baa_locked(role, info, init);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 static int mca_wireless_quick_charge_judge_temp(
@@ -1774,7 +1922,7 @@ mca_wireless_quick_charge_get_vstep(int cur_cap,
 
 #define MCA_WLS_OC_DECLINE_CV_5MV 5
 #define MCA_WLS_OC_DECLINE_CV_2MV 2
-static int mca_wireless_quick_charge_select_min_vbatt_th(
+static int mca_wireless_quick_charge_select_min_vbatt_th_baa_locked(
 	struct mca_wireless_quick_charge_info *info, int cur_max)
 {
 	int volt_para_size =
@@ -1801,7 +1949,21 @@ static int mca_wireless_quick_charge_select_min_vbatt_th(
 	return vbat_th;
 }
 
-static int mca_wireless_quick_charge_regulation(
+static int mca_wireless_quick_charge_select_min_vbatt_th(
+	struct mca_wireless_quick_charge_info *info, int cur_max)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_wireless_quick_charge_select_min_vbatt_th_baa_locked(info, cur_max);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_wireless_quick_charge_select_min_vbatt_th_baa_locked(info, cur_max);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
+static int mca_wireless_quick_charge_regulation_baa_locked(
 	struct mca_wireless_quick_charge_info *info)
 {
 	int vbat = info->proc_data.vbat[FG_IC_MASTER];
@@ -1930,13 +2092,27 @@ out:
 	return ret;
 }
 
+static int mca_wireless_quick_charge_regulation(
+	struct mca_wireless_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_wireless_quick_charge_regulation_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_wireless_quick_charge_regulation_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
 #define MCA_WLS_QUICK_CHG_TARGET_DIFF_THRESHOLD_MA 300
 #define MCA_WLS_QUICK_CHG_TAPER_DECREASE_STEP_MA 100
 #define MCA_WLS_QUICK_CHG_MAX_CURRENT_IBAT_OPENGO 500
 #define HALF_TAPER_REDUNDANCY_MV 5
 #define QUARTER_TAPER_REDUNDANCY_MV 7
 #define MCA_WLS_QUICK_CHG_TAPER_TIMEOUT 3
-static int mca_wireless_quick_charge_check_charge_done(
+static int mca_wireless_quick_charge_check_charge_done_baa_locked(
 	struct mca_wireless_quick_charge_info *info)
 {
 	int last_volt_stage =
@@ -1959,12 +2135,13 @@ static int mca_wireless_quick_charge_check_charge_done(
 	}
 
 	mca_log_info(
-		"[vbat: %d],[ibat: %d],[vbat_th: %d],[ibat_th: %d],[cur_max: %d],[delta_fv: %d],[taper_cnt: %d]\n",
+		"[vbat: %d],[ibat: %d],[vbat_th: %d],[ibat_th: %d],[cur_max: %d],[delta_fv: %d],[taper_cnt: %d],[reduce_cv: %d]\n",
 		info->proc_data.vbat[FG_IC_MASTER],
 		info->proc_data.ibat[FG_IC_MASTER], vbat_th, ibat_th, cur_max,
-		delta_fv, taper_cnt);
+		delta_fv, taper_cnt, info->sw_cv_taper_reduce_cv);
 
-	if (info->proc_data.vbat[FG_IC_MASTER] > vbat_th - delta_fv) {
+	if (info->proc_data.vbat[FG_IC_MASTER] >
+	    vbat_th - delta_fv - info->sw_cv_taper_reduce_cv) {
 		if (info->proc_data.ibat[FG_IC_MASTER] >= ibat_th)
 			taper_cnt = 0;
 		else {
@@ -2010,6 +2187,20 @@ static int mca_wireless_quick_charge_check_charge_done(
 		taper_cnt = 0;
 
 	return ret;
+}
+
+static int mca_wireless_quick_charge_check_charge_done(
+	struct mca_wireless_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_wireless_quick_charge_check_charge_done_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_wireless_quick_charge_check_charge_done_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 static int mca_wireless_quick_charge_select_volt_para(
@@ -2164,7 +2355,7 @@ static void mca_wireless_quick_charge_change_path(
 		mca_wireless_quick_charge_try2_multi_path(info);
 }
 
-static void mca_wireless_quick_charge_monitor_work(struct work_struct *work)
+static void mca_wireless_quick_charge_monitor_work_baa_locked(struct work_struct *work)
 {
 	struct mca_wireless_quick_charge_info *info = container_of(
 		work, struct mca_wireless_quick_charge_info, monitor_work.work);
@@ -2232,7 +2423,22 @@ out:
 	mca_wireless_quick_charge_stop_charging(info);
 }
 
-static int mca_wireless_quick_charge_get_status(int status, void *value,
+static void mca_wireless_quick_charge_monitor_work(struct work_struct *work)
+{
+	struct mca_wireless_quick_charge_info *info = container_of(
+		work, struct mca_wireless_quick_charge_info, monitor_work.work);
+	bool locked;
+
+	if (!info)
+		mca_wireless_quick_charge_monitor_work_baa_locked(work);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	mca_wireless_quick_charge_monitor_work_baa_locked(work);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+}
+
+static int mca_wireless_quick_charge_get_status_baa_locked(int status, void *value,
 						void *data)
 {
 	struct mca_wireless_quick_charge_info *info =
@@ -2282,6 +2488,21 @@ static int mca_wireless_quick_charge_get_status(int status, void *value,
 	}
 
 	return 0;
+}
+
+static int mca_wireless_quick_charge_get_status(int status, void *value,
+						void *data)
+{
+	struct mca_wireless_quick_charge_info *info = data;
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_wireless_quick_charge_get_status_baa_locked(status, value, data);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_wireless_quick_charge_get_status_baa_locked(status, value, data);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 static void mca_wireless_quick_charge_parse_stage_para(
@@ -2803,6 +3024,8 @@ mca_wireless_quick_charge_parse_dt(struct mca_wireless_quick_charge_info *info)
 		of_property_read_bool(node, "support-base-flip");
 	(void)mca_parse_dts_u32(node, "max_rx_vout_request",
 				&info->max_rx_vout_request, 19500);
+	(void)mca_parse_dts_u32(node, "sw_cv_taper_reduce_cv",
+				&info->sw_cv_taper_reduce_cv, 0);
 	mca_wireless_quick_charge_parse_chg_mode_info(node, info);
 	/* charge para */
 	mca_wireless_quick_charge_parse_vstep_para(info);
@@ -2904,7 +3127,6 @@ static int mca_wireless_quick_charge_thermal_flip_voter_cb(
 static int mca_wireless_quick_charge_create_voter(
 	struct mca_wireless_quick_charge_info *info)
 {
-	struct mca_votable *smartchg_ichg_voter = NULL;
 
 	platform_class_cp_get_chip_vendor(CP_ROLE_MASTER, &info->cp_chip_vendor);
 	if (info->cp_chip_vendor == 0 &&
@@ -2944,10 +3166,8 @@ static int mca_wireless_quick_charge_create_voter(
 	if (IS_ERR(info->thermal_flip_voter))
 		goto error;
 	info->flip_charge_curr_voter = mca_find_votable("flip_charge_curr");
-	smartchg_ichg_voter = mca_find_votable("smartchg_delta_ichg");
-	if (smartchg_ichg_voter)
-		info->smartchg_data.delta_ichg =
-			mca_get_effective_result(smartchg_ichg_voter);
+	(void)mca_get_effective_result_by_name("smartchg_delta_ichg",
+					       &info->smartchg_data.delta_ichg);
 
 	mca_log_info("create voter succ\n");
 	return 0;
@@ -3012,6 +3232,9 @@ static struct mca_smartchg_if_ops g_quick_wireless_smartchg_if_ops = {
 	.set_soc_limit_sts =
 		mca_wireless_quick_charge_smartchg_soc_limit_callback,
 	.update_baa_para = mca_wireless_quick_charge_smartchg_update_baa_para,
+	.prepare_baa_para = mca_wireless_quick_charge_smartchg_baa_prepare,
+	.commit_baa_para = mca_wireless_quick_charge_smartchg_baa_commit,
+	.finish_baa_para = mca_wireless_quick_charge_smartchg_baa_finish,
 };
 
 static int mca_wireless_quick_charge_probe(struct platform_device *pdev)
@@ -3031,6 +3254,7 @@ static int mca_wireless_quick_charge_probe(struct platform_device *pdev)
 	if (!info)
 		return -ENOMEM;
 
+	mca_baa_guard_init(&info->baa_guard);
 	info->dev = &pdev->dev;
 	platform_set_drvdata(pdev, info);
 	ret = mca_wireless_quick_charge_parse_dt(info);
@@ -3068,6 +3292,9 @@ static int mca_wireless_quick_charge_probe(struct platform_device *pdev)
 
 static int mca_wireless_quick_charge_remove(struct platform_device *pdev)
 {
+	void *info = platform_get_drvdata(pdev);
+
+	mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_WL_QC, info);
 	return 0;
 }
 
