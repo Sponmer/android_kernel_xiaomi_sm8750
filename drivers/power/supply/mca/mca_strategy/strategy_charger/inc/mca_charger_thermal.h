@@ -28,6 +28,7 @@ enum mca_thermal_sysfs_attr_ele {
 	MCA_THERMAL_WIRELESS_CTRL_LIMIT,
 	MCA_THERMAL_WIRELESS_QUICK_CHG_CTRL_LIMIT,
 	MCA_THERMAL_WIRELESS_THERMAL_REMOVE,
+	MCA_THERMAL_WIRELESS_MAG_CTRL_LIMIT,
 };
 
 #define MAX_THERMAL_LEVEL 16
@@ -94,6 +95,7 @@ struct mca_thermal_ctrl_info {
 	int sic_init_fcc;
 	int chg_curr;
 	int limit_level;
+	int magnet_limit_level;
 	int quickchg_limit_level;
 	int wired_thermal_remove;
 	int wls_thermal_remove;
@@ -109,11 +111,12 @@ struct mca_sic_data {
 	int sic_init_fcc;
 };
 
-#define POWER_MAX_LIST 4
+#define POWER_MAX_LIST 5
 struct mca_sic_data sic_init_list[POWER_MAX_LIST] = {
 	{ 33, 6600 },
 	{ 67, 12400 },
 	{ 90, 15600 },
+	{ 100, 17600 },
 	{ 120, 22000 },
 };
 
@@ -133,6 +136,8 @@ struct mca_thermal_info {
 	int support_base_flip;
 	struct mca_votable *wired_voter[THERMAL_MODE_MAX];
 	struct mca_votable *wireless_voter[THERMAL_MODE_WIRELESS_MAX];
+	struct mca_votable *flip_voter;
+	struct mca_votable *wls_flip_voter;
 	struct mca_thermal_ctrl_info wired_ctrl_info;
 	struct mca_thermal_ctrl_info wireless_ctrl_info;
 	struct mca_buck_jeita_smartchg_data smartchg_data;
