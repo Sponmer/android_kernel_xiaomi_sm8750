@@ -117,7 +117,10 @@ struct mca_buckchg_jeita_dev {
 	struct mca_buck_jeita_smartchg_data smartchg_data;
 	bool baacfg_update;
 	int vterm;
+	int vfloat;
 	int jeita_hot_termination_hyst;
+	int cold_zone;
+	bool support_dynamic_fv;
 };
 
 #endif /* __MCA_BUCKCHG_JEITA_H__ */
