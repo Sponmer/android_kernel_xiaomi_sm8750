@@ -184,8 +184,20 @@ struct fuelguage_ic_ops {
 	int (*fg_ic_get_batt_abnormal_info)(void *data, int *);
 	int (*fg_ic_get_first_usage_date)(void *data, u8 *buf);
 	int (*fg_ic_get_manufacturing_date)(void *data, u8 *buf);
-	int (*fg_ic_set_first_usage_date)(void *data, int);
+	int (*fg_ic_set_first_usage_date)(void *data, const char *date);
 	int (*fg_ic_qbg_send_chg_data)(void *data);
+	int (*fg_ic_get_csd_flag)(void *data, int *flag);
+	int (*fg_ic_get_batt_qmax)(void *data, int *qmax);
+	int (*fg_ic_get_fcc_default)(void *data, bool *enabled);
+	int (*fg_ic_set_dynamic_fv)(void *data, int fv);
+	int (*fg_ic_get_fg_vendor)(void *data, int *vendor);
+	int (*fg_ic_get_batt_sn)(void *data, u8 *sn);
+	int (*fg_ic_get_iaver)(void *data, int *curr);
+	int (*fg_ic_get_vsiloss)(void *data, int *loss);
+	int (*fg_ic_get_fast_mode_times)(void *data, int *times);
+	int (*fg_ic_get_cc_coulomb_integral)(void *data, int *integral);
+	int (*fg_ic_set_fast_mode_times)(void *data, int times);
+	int (*fg_ic_read_one_co)(void *data, int *co);
 };
 int platform_fg_ic_ops_register(unsigned int ic_role, void *data,
 				struct fuelguage_ic_ops *platform_fg_ops);
@@ -252,9 +264,30 @@ int platform_fg_ops_get_original_temp(unsigned int ic_role, int *temp);
 int platform_fg_ops_get_average_current(unsigned int ic_role, int *curr);
 int platform_fg_ops_get_ota_update_flag(unsigned int ic_role, int *flag);
 int platform_fg_ops_ota_update_check(unsigned int ic_role);
+/* OCD, HOCD, CUV, HCUV, HSCD, COV, HCOV, OCC, HOCC: count/cycle pairs. */
+#define MCA_FG_ABNORMAL_INFO_COUNT 18
 void platform_fg_ops_get_batt_abnormal_info(unsigned int ic_role, int *info);
+int platform_fg_ops_get_batt_abnormal_info_checked(unsigned int ic_role, int *info);
+int platform_fg_ops_get_csd_flag(unsigned int ic_role, int *flag);
+int platform_fg_ops_get_batt_qmax(unsigned int ic_role, int *qmax);
+int platform_fg_ops_get_fcc_default(unsigned int ic_role, bool *enabled);
 int platform_fg_ops_get_first_usage_date(unsigned int ic_role, u8 *buf);
 int platform_fg_ops_get_manufacturing_date(unsigned int ic_role, u8 *buf);
-void platform_fg_ops_set_first_usage_date(unsigned int ic_role, int date);
+void platform_fg_ops_set_first_usage_date(unsigned int ic_role,
+					  const char *date);
 void platform_fg_ops_qbg_send_chg_data(unsigned int ic_role);
+int platform_fg_ops_set_dynamic_fv(unsigned int ic_role, int fv);
+#define MCA_FG_BATT_SN_LENGTH 32
+int platform_fg_ops_get_fg_vendor(unsigned int ic_role, int *vendor);
+/* Caller supplies at least MCA_FG_BATT_SN_LENGTH bytes; raw, unterminated data. */
+int platform_fg_ops_get_batt_sn(unsigned int ic_role, u8 *sn);
+int platform_fg_ops_get_iaver(unsigned int ic_role, int *curr);
+int platform_fg_ops_get_vsiloss(unsigned int ic_role, int *loss);
+int platform_fg_ops_get_fast_mode_times(unsigned int ic_role, int *times);
+int platform_fg_ops_get_cc_coulomb_integral(unsigned int ic_role, int *integral);
+
+int platform_fg_ops_set_fast_mode_times(unsigned int ic_role, int times);
+
+int platform_fg_ops_get_co_status(unsigned int ic_role, int *co);
+
 #endif /* _MCA_PLATFORM_PLATFORM_FG_IC_OPS_H_ */

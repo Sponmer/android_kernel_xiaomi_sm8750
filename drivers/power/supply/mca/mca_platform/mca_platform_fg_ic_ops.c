@@ -277,6 +277,17 @@ int platform_fg_ops_set_fastcharge(unsigned int ic_role, bool en)
 }
 EXPORT_SYMBOL(platform_fg_ops_set_fastcharge);
 
+int platform_fg_ops_set_dynamic_fv(unsigned int ic_role, int fv)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (platform_fg_ops_invalid(temp_info, fg_ic_set_dynamic_fv))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_set_dynamic_fv(temp_info->data, fv);
+}
+EXPORT_SYMBOL(platform_fg_ops_set_dynamic_fv);
+
 int platform_fg_ops_get_chg_vol(unsigned int ic_role, int *volt)
 {
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
@@ -736,14 +747,20 @@ int platform_fg_ops_ota_update_check(unsigned int ic_role)
 }
 EXPORT_SYMBOL(platform_fg_ops_ota_update_check);
 
-void platform_fg_ops_get_batt_abnormal_info(unsigned int ic_role, int *info)
+int platform_fg_ops_get_batt_abnormal_info_checked(unsigned int ic_role, int *info)
 {
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_batt_abnormal_info))
-		return;
+		return -EOPNOTSUPP;
 
-	temp_info->ops->fg_ic_get_batt_abnormal_info(temp_info->data, info);
+	return temp_info->ops->fg_ic_get_batt_abnormal_info(temp_info->data, info);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_batt_abnormal_info_checked);
+
+void platform_fg_ops_get_batt_abnormal_info(unsigned int ic_role, int *info)
+{
+	platform_fg_ops_get_batt_abnormal_info_checked(ic_role, info);
 }
 EXPORT_SYMBOL(platform_fg_ops_get_batt_abnormal_info);
 
@@ -770,7 +787,8 @@ int platform_fg_ops_get_manufacturing_date(unsigned int ic_role, u8 *buf)
 }
 EXPORT_SYMBOL(platform_fg_ops_get_manufacturing_date);
 
-void platform_fg_ops_set_first_usage_date(unsigned int ic_role, int date)
+void platform_fg_ops_set_first_usage_date(unsigned int ic_role,
+					  const char *date)
 {
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
@@ -802,3 +820,139 @@ module_platform_driver(platform_fg_ops_driver);
 MODULE_DESCRIPTION("platform fg ops");
 MODULE_AUTHOR("liyuze1@xiaomi.com");
 MODULE_LICENSE("GPL v2");
+
+int platform_fg_ops_get_csd_flag(unsigned int ic_role, int *flag)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (platform_fg_ops_invalid(temp_info, fg_ic_get_csd_flag))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_get_csd_flag(temp_info->data, flag);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_csd_flag);
+
+int platform_fg_ops_get_batt_qmax(unsigned int ic_role, int *qmax)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (platform_fg_ops_invalid(temp_info, fg_ic_get_batt_qmax))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_get_batt_qmax(temp_info->data, qmax);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_batt_qmax);
+
+int platform_fg_ops_get_fcc_default(unsigned int ic_role, bool *enabled)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (platform_fg_ops_invalid(temp_info, fg_ic_get_fcc_default))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_get_fcc_default(temp_info->data, enabled);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_fcc_default);
+
+int platform_fg_ops_get_fg_vendor(unsigned int ic_role, int *vendor)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (!vendor)
+		return -EINVAL;
+	if (platform_fg_ops_invalid(temp_info, fg_ic_get_fg_vendor))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_get_fg_vendor(temp_info->data, vendor);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_fg_vendor);
+
+int platform_fg_ops_get_batt_sn(unsigned int ic_role, u8 *sn)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (!sn)
+		return -EINVAL;
+	if (platform_fg_ops_invalid(temp_info, fg_ic_get_batt_sn))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_get_batt_sn(temp_info->data, sn);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_batt_sn);
+
+int platform_fg_ops_get_iaver(unsigned int ic_role, int *curr)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (!curr)
+		return -EINVAL;
+	if (platform_fg_ops_invalid(temp_info, fg_ic_get_iaver))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_get_iaver(temp_info->data, curr);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_iaver);
+
+int platform_fg_ops_get_vsiloss(unsigned int ic_role, int *loss)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (!loss)
+		return -EINVAL;
+	if (platform_fg_ops_invalid(temp_info, fg_ic_get_vsiloss))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_get_vsiloss(temp_info->data, loss);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_vsiloss);
+
+int platform_fg_ops_get_fast_mode_times(unsigned int ic_role, int *times)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (!times)
+		return -EINVAL;
+	if (platform_fg_ops_invalid(temp_info, fg_ic_get_fast_mode_times))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_get_fast_mode_times(temp_info->data, times);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_fast_mode_times);
+
+int platform_fg_ops_get_cc_coulomb_integral(unsigned int ic_role, int *integral)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (!integral)
+		return -EINVAL;
+	if (platform_fg_ops_invalid(temp_info, fg_ic_get_cc_coulomb_integral))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_get_cc_coulomb_integral(temp_info->data, integral);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_cc_coulomb_integral);
+
+int platform_fg_ops_set_fast_mode_times(unsigned int ic_role, int times)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (times < 0 || times > U16_MAX)
+		return -EINVAL;
+	if (platform_fg_ops_invalid(temp_info, fg_ic_set_fast_mode_times))
+		return -EOPNOTSUPP;
+	return temp_info->ops->fg_ic_set_fast_mode_times(temp_info->data, times);
+}
+EXPORT_SYMBOL(platform_fg_ops_set_fast_mode_times);
+
+int platform_fg_ops_get_co_status(unsigned int ic_role, int *co)
+{
+	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
+
+	if (!co)
+		return -EINVAL;
+	if (platform_fg_ops_invalid(temp_info, fg_ic_read_one_co))
+		return -EOPNOTSUPP;
+
+	return temp_info->ops->fg_ic_read_one_co(temp_info->data, co);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_co_status);
