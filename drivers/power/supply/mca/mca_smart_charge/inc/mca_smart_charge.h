@@ -168,10 +168,12 @@ struct smart_bypass_temp_section {
 	int fcc;
 };
 
+struct smart_charge_basp_device;
+
 struct smart_charge_info {
+	bool stopping;
 	struct class *smart_charge_class;
-	struct cdev pri_dev;
-	struct device *sys_dev;
+	struct smart_charge_basp_device *basp;
 	struct device *dev;
 	dev_t dev_num;
 	struct delayed_work smart_charge_work;
@@ -221,6 +223,7 @@ struct smart_charge_info {
 	int bypass_entry_soc;
 	int bypass_exit_soc;
 	uint16_t bypass_enable;
+	uint16_t bypass_reserved;
 	uint16_t last_bypass_state;
 	int bypass_active;
 	int bypass_temp_index;
@@ -237,6 +240,23 @@ struct smart_charge_info {
 	struct smart_bypass_temp_section
 		bypass_low_lmt[SMART_BYPASS_TEMP_SECTION_MAX];
 	int mishow_config;
+	struct mca_votable *soc_limit_voter;
+	struct mutex batt_safe_lock;
+	struct mca_votable *curr_max_voter;
+	int batt_safe_lvl;
+	int batt_safe_vlim;
+	bool support_batt_safe_lvl;
+	bool batt_safe_active;
+	bool batt_safe_vlim_loaded;
+};
+
+enum smart_chg_batt_safe_level {
+	SMART_BATT_SAFE_LEVEL_RESET,
+	SMART_BATT_SAFE_LEVEL1,
+	SMART_BATT_SAFE_LEVEL2,
+	SMART_BATT_SAFE_LEVEL3,
+	SMART_BATT_SAFE_LEVEL4,
+	SMART_BATT_SAFE_LEVEL_MAX_INDEX,
 };
 
 enum smartchg_attr_list {
@@ -249,6 +269,8 @@ enum smartchg_attr_list {
 	MCA_PROP_SCENE,
 	MCA_PROP_BOARD_TEMP,
 	MCA_PROP_SMART_SIC_MODE,
+	MCA_PROP_BATT_SAFE_LVL = 10,
+	MCA_PROP_BATT_SAFE_VLIM = 11,
 };
 
 enum smartchg_cell_type {

@@ -31,6 +31,7 @@
 #include <linux/kdev_t.h>
 #include <linux/fs.h>
 #include <linux/cdev.h>
+#include <linux/device.h>
 #include <linux/mm.h>
 #include <linux/version.h>
 #include <mca/protocol/protocol_class.h>
@@ -49,6 +50,8 @@
 #include <mca/common/mca_hwid.h>
 #include <mca/shared_memory/charger_partition_class.h>
 #include <linux/ktime.h>
+#include <linux/mutex.h>
+#include <linux/srcu.h>
 #include "hwid.h"
 
 #ifndef MCA_LOG_TAG
@@ -76,33 +79,93 @@ enum mca_smart_charge_ioctrl_cmd {
 	_IOC(_IOC_READ | _IOC_WRITE, MCA_SMARTCHG_MAGIC, \
 	     MCA_SMARTCHG_CMD_DATA, PAGE_SIZE)
 
-static struct smart_charge_info *global_smartchg_info;
+/* Cdev references and open files may outlive the platform driver's state. */
+struct smart_charge_basp_device {
+	struct device dev;
+	struct cdev cdev;
+	/* Serializes attachment, session I/O and final BAA application. */
+	struct mutex lock;
+	struct smart_charge_info *info;
+	char *mmap_addr;
+	size_t mmap_size;
+	int map_flag;
+};
+
+static struct smart_charge_info __rcu *global_smartchg_info;
+DEFINE_STATIC_SRCU(smart_charge_api_srcu);
+static DEFINE_MUTEX(smart_charge_probe_lock);
 static struct mca_smartchg_if_ops
-	*g_mca_smartchg_if_ops[MCA_SMARTCHG_IF_CHG_TYPE_END];
+	g_mca_smartchg_if_ops[MCA_SMARTCHG_IF_CHG_TYPE_END][2];
+static struct mca_smartchg_if_ops __rcu
+	*g_mca_smartchg_if_active[MCA_SMARTCHG_IF_CHG_TYPE_END];
+static unsigned int g_mca_smartchg_if_bank[MCA_SMARTCHG_IF_CHG_TYPE_END];
+static DEFINE_MUTEX(smart_charge_provider_writer_lock);
+DEFINE_STATIC_SRCU(smart_charge_provider_srcu);
 static void smart_charge_report_scene(struct smart_charge_info *info,
 				      int scene);
 
-static struct mca_smartchg_if_ops *mca_smartchg_if_get_ops(unsigned int type)
+static const struct mca_smartchg_if_ops *mca_smartchg_if_get_ops(unsigned int type)
 {
-	return g_mca_smartchg_if_ops[type];
+	if (type >= MCA_SMARTCHG_IF_CHG_TYPE_END)
+		return NULL;
+	return srcu_dereference(g_mca_smartchg_if_active[type],
+				&smart_charge_provider_srcu);
 }
 
 int mca_smartchg_if_ops_register(struct mca_smartchg_if_ops *ops)
 {
+	struct mca_smartchg_if_ops *next;
+	unsigned int bank;
+
 	if (!ops) {
-		mca_log_err("ops invalid %d\n");
+		mca_log_err("ops invalid\n");
 		return -1;
 	}
-
 	if (ops->type < 0 || ops->type >= MCA_SMARTCHG_IF_CHG_TYPE_END) {
 		mca_log_err("ops->type invalid %d\n", ops->type);
 		return -1;
 	}
 
-	g_mca_smartchg_if_ops[ops->type] = ops;
+	mutex_lock(&smart_charge_provider_writer_lock);
+	bank = g_mca_smartchg_if_bank[ops->type] ^ 1;
+	next = &g_mca_smartchg_if_ops[ops->type][bank];
+	/* Published callback/data pairs must not track later template changes. */
+	*next = *ops;
+	rcu_assign_pointer(g_mca_smartchg_if_active[ops->type], next);
+	g_mca_smartchg_if_bank[ops->type] = bank;
+	/* Wait before this bank can become an inactive bank eligible for reuse. */
+	synchronize_srcu(&smart_charge_provider_srcu);
+	mutex_unlock(&smart_charge_provider_writer_lock);
 	return 0;
 }
 EXPORT_SYMBOL(mca_smartchg_if_ops_register);
+
+int mca_smartchg_if_ops_unregister(unsigned int type, void *data)
+{
+	const struct mca_smartchg_if_ops *old;
+	int ret = 0;
+
+	if (type >= MCA_SMARTCHG_IF_CHG_TYPE_END)
+		return -EINVAL;
+	mutex_lock(&smart_charge_provider_writer_lock);
+	old = rcu_dereference_protected(g_mca_smartchg_if_active[type],
+					lockdep_is_held(&smart_charge_provider_writer_lock));
+	if (!old) {
+		ret = -ENOENT;
+		goto out;
+	}
+	if (old->data != data) {
+		ret = -EINVAL;
+		goto out;
+	}
+	rcu_assign_pointer(g_mca_smartchg_if_active[type], NULL);
+	/* Includes a BAA transaction's final finish/abort callback. */
+	synchronize_srcu(&smart_charge_provider_srcu);
+out:
+	mutex_unlock(&smart_charge_provider_writer_lock);
+	return ret;
+}
+EXPORT_SYMBOL(mca_smartchg_if_ops_unregister);
 
 static ssize_t smart_charge_sysfs_show(struct device *dev,
 				       struct device_attribute *attr,
@@ -128,6 +191,10 @@ struct mca_sysfs_attr_info smartchg_sysfs_field_tbl[] = {
 			  board_temp),
 	mca_sysfs_attr_rw(smart_charge_sysfs, 0664, MCA_PROP_SMART_SIC_MODE,
 			  smart_sic_mode),
+	mca_sysfs_attr_rw(smart_charge_sysfs, 0664, MCA_PROP_BATT_SAFE_LVL,
+			  batt_safe_lvl),
+	mca_sysfs_attr_rw(smart_charge_sysfs, 0664, MCA_PROP_BATT_SAFE_VLIM,
+			  batt_safe_vlim),
 };
 
 #define SMARTCHG_SYSFS_ATTRS_SIZE ARRAY_SIZE(smartchg_sysfs_field_tbl)
@@ -138,10 +205,8 @@ static const struct attribute_group smartchg_sysfs_attr_group = {
 	.attrs = smartchg_sysfs_attrs,
 };
 
-void mca_smartchg_set_scene(int scene)
+static void mca_smartchg_set_scene_info(struct smart_charge_info *info, int scene)
 {
-	struct smart_charge_info *info = global_smartchg_info;
-
 	if (!info) {
 		mca_log_err("info is null\n");
 		return;
@@ -163,12 +228,22 @@ void mca_smartchg_set_scene(int scene)
 	cancel_delayed_work_sync(&info->smart_sense_chg_work);
 	schedule_delayed_work(&info->smart_sense_chg_work, 0);
 }
+
+void mca_smartchg_set_scene(int scene)
+{
+	struct smart_charge_info *info;
+	int idx;
+
+	idx = srcu_read_lock(&smart_charge_api_srcu);
+	info = srcu_dereference(global_smartchg_info, &smart_charge_api_srcu);
+	if (info && !READ_ONCE(info->stopping))
+		mca_smartchg_set_scene_info(info, scene);
+	srcu_read_unlock(&smart_charge_api_srcu, idx);
+}
 EXPORT_SYMBOL(mca_smartchg_set_scene);
 
-int mca_smartchg_get_scene(void)
+static int mca_smartchg_get_scene_info(struct smart_charge_info *info)
 {
-	struct smart_charge_info *info = global_smartchg_info;
-
 	if (!info) {
 		mca_log_err("info is null\n");
 		return 0;
@@ -179,12 +254,23 @@ int mca_smartchg_get_scene(void)
 
 	return info->scene;
 }
+
+int mca_smartchg_get_scene(void)
+{
+	struct smart_charge_info *info;
+	int idx, ret = 0;
+
+	idx = srcu_read_lock(&smart_charge_api_srcu);
+	info = srcu_dereference(global_smartchg_info, &smart_charge_api_srcu);
+	if (info && !READ_ONCE(info->stopping))
+		ret = mca_smartchg_get_scene_info(info);
+	srcu_read_unlock(&smart_charge_api_srcu, idx);
+	return ret;
+}
 EXPORT_SYMBOL(mca_smartchg_get_scene);
 
-void mca_smartchg_set_board_temp(int board_temp)
+static void mca_smartchg_set_board_temp_info(struct smart_charge_info *info, int board_temp)
 {
-	struct smart_charge_info *info = global_smartchg_info;
-
 	if (!info) {
 		mca_log_err("info is null\n");
 		return;
@@ -193,12 +279,22 @@ void mca_smartchg_set_board_temp(int board_temp)
 	mca_log_info("set board_temp: %d\n", board_temp);
 	info->board_temp = board_temp;
 }
+
+void mca_smartchg_set_board_temp(int board_temp)
+{
+	struct smart_charge_info *info;
+	int idx;
+
+	idx = srcu_read_lock(&smart_charge_api_srcu);
+	info = srcu_dereference(global_smartchg_info, &smart_charge_api_srcu);
+	if (info && !READ_ONCE(info->stopping))
+		mca_smartchg_set_board_temp_info(info, board_temp);
+	srcu_read_unlock(&smart_charge_api_srcu, idx);
+}
 EXPORT_SYMBOL(mca_smartchg_set_board_temp);
 
-int mca_smartchg_get_board_temp(void)
+static int mca_smartchg_get_board_temp_info(struct smart_charge_info *info)
 {
-	struct smart_charge_info *info = global_smartchg_info;
-
 	if (!info) {
 		mca_log_err("info is null\n");
 		return 0;
@@ -206,22 +302,46 @@ int mca_smartchg_get_board_temp(void)
 
 	return info->board_temp;
 }
+
+int mca_smartchg_get_board_temp(void)
+{
+	struct smart_charge_info *info;
+	int idx, ret = 0;
+
+	idx = srcu_read_lock(&smart_charge_api_srcu);
+	info = srcu_dereference(global_smartchg_info, &smart_charge_api_srcu);
+	if (info && !READ_ONCE(info->stopping))
+		ret = mca_smartchg_get_board_temp_info(info);
+	srcu_read_unlock(&smart_charge_api_srcu, idx);
+	return ret;
+}
 EXPORT_SYMBOL(mca_smartchg_get_board_temp);
 
-int mca_smartchg_is_extreme_cold_enabled(void)
+static int mca_smartchg_is_extreme_cold_enabled_info(struct smart_charge_info *info)
 {
-	if (global_smartchg_info)
-		return global_smartchg_info->smart_chg_data
+	if (info)
+		return info->smart_chg_data
 			       .smart_chgcfg[SMART_CHG_EXTREME_COLD]
 			       .enable == 1;
 	return false;
 }
+
+int mca_smartchg_is_extreme_cold_enabled(void)
+{
+	struct smart_charge_info *info;
+	int idx, ret = 0;
+
+	idx = srcu_read_lock(&smart_charge_api_srcu);
+	info = srcu_dereference(global_smartchg_info, &smart_charge_api_srcu);
+	if (info && !READ_ONCE(info->stopping))
+		ret = mca_smartchg_is_extreme_cold_enabled_info(info);
+	srcu_read_unlock(&smart_charge_api_srcu, idx);
+	return ret;
+}
 EXPORT_SYMBOL(mca_smartchg_is_extreme_cold_enabled);
 
-int mca_smartchg_get_limit_soc(void)
+static int mca_smartchg_get_limit_soc_info(struct smart_charge_info *info)
 {
-	struct smart_charge_info *info = global_smartchg_info;
-
 	if (!info) {
 		mca_log_err("info is null\n");
 		return 0;
@@ -229,6 +349,19 @@ int mca_smartchg_get_limit_soc(void)
 	if (info->soc_limit_enable)
 		return info->soc_limit;
 	return 0;
+}
+
+int mca_smartchg_get_limit_soc(void)
+{
+	struct smart_charge_info *info;
+	int idx, ret = 0;
+
+	idx = srcu_read_lock(&smart_charge_api_srcu);
+	info = srcu_dereference(global_smartchg_info, &smart_charge_api_srcu);
+	if (info && !READ_ONCE(info->stopping))
+		ret = mca_smartchg_get_limit_soc_info(info);
+	srcu_read_unlock(&smart_charge_api_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(mca_smartchg_get_limit_soc);
 
@@ -359,7 +492,7 @@ static void smart_charge_handle_sense_chg(struct smart_charge_info *info)
 //	bool enable, int soc_limit_thre)
 //{
 //	int curr_soc = 0;
-//	static struct mca_smartchg_if_ops *if_ops;
+//	const struct mca_smartchg_if_ops *if_ops;
 
 //	if (enable) {
 //		curr_soc = strategy_class_fg_ops_get_soc();
@@ -389,9 +522,9 @@ static void smart_charge_handle_sense_chg(struct smart_charge_info *info)
 //	}
 //}
 
-static void smart_charge_set_soc_limit(bool enable)
+static void smart_charge_set_soc_limit_srcu_locked(bool enable)
 {
-	static struct mca_smartchg_if_ops *if_ops;
+	const struct mca_smartchg_if_ops *if_ops;
 
 	for (int i = 0; i < MCA_SMARTCHG_IF_CHG_TYPE_END; i++) {
 		if_ops = mca_smartchg_if_get_ops(i);
@@ -401,12 +534,24 @@ static void smart_charge_set_soc_limit(bool enable)
 	}
 }
 
+static void smart_charge_set_soc_limit(bool enable)
+{
+	int idx;
+
+	idx = srcu_read_lock(&smart_charge_provider_srcu);
+	smart_charge_set_soc_limit_srcu_locked(enable);
+	srcu_read_unlock(&smart_charge_provider_srcu, idx);
+}
+
 #define SMART_CHG_SOC_HYS 2
 static void smart_charge_soc_limit_workfunc(struct work_struct *work)
 {
 	struct smart_charge_info *info = container_of(
 		work, struct smart_charge_info, smart_soc_limit_work.work);
 	int curr_soc = 0;
+
+	if (info && READ_ONCE(info->stopping))
+		return;
 
 	if (!info->online) {
 		mca_log_err("adapter is plugout, don't handle soc limit\n");
@@ -509,9 +654,32 @@ smartcharging_handle_algorithm_conflict(struct smart_charge_info *info)
 	//smartcharging_handle_soc_limit_process(info, !!soc_upper_thre, info->soc_limit);
 }
 
-static void smartcharging_handle_wls_super(struct smart_charge_info *info)
+static int mca_smartchg_set_batt_emerg_soc_limit_info(struct smart_charge_info *info, int value)
 {
-	static struct mca_smartchg_if_ops *if_ops;
+	if (!info || value < 1 || value > 100)
+		return 0;
+	/* Stock has no verified initialization for this voter (offset 0x258). */
+	mca_vote(info->soc_limit_voter, "batt_emerg", true, value);
+	return 0;
+}
+
+int mca_smartchg_set_batt_emerg_soc_limit(int value)
+{
+	struct smart_charge_info *info;
+	int idx, ret = 0;
+
+	idx = srcu_read_lock(&smart_charge_api_srcu);
+	info = srcu_dereference(global_smartchg_info, &smart_charge_api_srcu);
+	if (info && !READ_ONCE(info->stopping))
+		ret = mca_smartchg_set_batt_emerg_soc_limit_info(info, value);
+	srcu_read_unlock(&smart_charge_api_srcu, idx);
+	return ret;
+}
+EXPORT_SYMBOL(mca_smartchg_set_batt_emerg_soc_limit);
+
+static void smartcharging_handle_wls_super_srcu_locked(struct smart_charge_info *info)
+{
+	const struct mca_smartchg_if_ops *if_ops;
 
 	for (int i = 0; i < MCA_SMARTCHG_IF_CHG_TYPE_END; i++) {
 		if_ops = mca_smartchg_if_get_ops(i);
@@ -524,10 +692,19 @@ static void smartcharging_handle_wls_super(struct smart_charge_info *info)
 	}
 }
 
-static void smartcharging_handle_power_boost(struct smart_charge_info *info,
-					     int type)
+static void smartcharging_handle_wls_super(struct smart_charge_info *info)
 {
-	static struct mca_smartchg_if_ops *if_ops;
+	int idx;
+
+	idx = srcu_read_lock(&smart_charge_provider_srcu);
+	smartcharging_handle_wls_super_srcu_locked(info);
+	srcu_read_unlock(&smart_charge_provider_srcu, idx);
+}
+
+static void smartcharging_handle_power_boost_srcu_locked(struct smart_charge_info *info,
+							 int type)
+{
+	const struct mca_smartchg_if_ops *if_ops;
 
 	for (int i = 0; i < MCA_SMARTCHG_IF_CHG_TYPE_END; i++) {
 		if_ops = mca_smartchg_if_get_ops(i);
@@ -548,9 +725,19 @@ static void smartcharging_handle_power_boost(struct smart_charge_info *info,
 	}
 }
 
-static void smartcharging_handle_wls_quiet(struct smart_charge_info *info)
+static void smartcharging_handle_power_boost(struct smart_charge_info *info,
+					     int type)
 {
-	static struct mca_smartchg_if_ops *if_ops;
+	int idx;
+
+	idx = srcu_read_lock(&smart_charge_provider_srcu);
+	smartcharging_handle_power_boost_srcu_locked(info, type);
+	srcu_read_unlock(&smart_charge_provider_srcu, idx);
+}
+
+static void smartcharging_handle_wls_quiet_srcu_locked(struct smart_charge_info *info)
+{
+	const struct mca_smartchg_if_ops *if_ops;
 
 	for (int i = 0; i < MCA_SMARTCHG_IF_CHG_TYPE_END; i++) {
 		if_ops = mca_smartchg_if_get_ops(i);
@@ -563,15 +750,24 @@ static void smartcharging_handle_wls_quiet(struct smart_charge_info *info)
 	}
 }
 
-static void smartcharging_handle_controlmessage(void)
+static void smartcharging_handle_wls_quiet(struct smart_charge_info *info)
 {
-	struct smart_charge_info *info = global_smartchg_info;
-	uint32_t smart_header = info->smart_chg_control.AsUINT32;
+	int idx;
+
+	idx = srcu_read_lock(&smart_charge_provider_srcu);
+	smartcharging_handle_wls_quiet_srcu_locked(info);
+	srcu_read_unlock(&smart_charge_provider_srcu, idx);
+}
+
+static void smartcharging_handle_controlmessage(struct smart_charge_info *info)
+{
+	u32 smart_header;
 	int soc = strategy_class_fg_ops_get_soc();
 
 	if (!info)
 		return;
 
+	smart_header = info->smart_chg_control.AsUINT32;
 	smart_header = (smart_header & 0xFFFE);
 	smart_header = (smart_header - 1) & smart_header;
 	mca_log_info("smart_header: %d", smart_header);
@@ -689,23 +885,22 @@ static void smartcharging_handle_controlmessage(void)
 		smartcharging_handle_power_boost(
 			info, SMART_CHG_TRAVELWAIT_PWR_BOOST);
 	} else if (info->smart_chg_control.smart_bypass) {
+		info->bypass_reserved = 0;
 		info->bypass_enable = info->smart_chg_control.enable & 1;
 	}
 }
 
-static int smartcharging_receive_control_message(int val)
+static int smartcharging_receive_control_message(struct smart_charge_info *info, int val)
 {
-	struct smart_charge_info *info = global_smartchg_info;
 
 	info->smart_chg_control.AsUINT32 = val;
 	mca_log_info("smart_chg value is %08x\n", val);
-	smartcharging_handle_controlmessage();
+	smartcharging_handle_controlmessage(info);
 	return 0;
 }
 
-static int get_smart_chg_message(void)
+static int get_smart_chg_message(struct smart_charge_info *info)
 {
-	struct smart_charge_info *info = global_smartchg_info;
 	uint32_t control_header = 0;
 	int index = 0;
 
@@ -721,9 +916,8 @@ static int get_smart_chg_message(void)
 	return control_header;
 }
 
-static int handle_smart_batt_message(int val)
+static int handle_smart_batt_message(struct smart_charge_info *info, int val)
 {
-	struct smart_charge_info *info = global_smartchg_info;
 	int vote_value;
 
 	info->smart_batt_val = val;
@@ -735,16 +929,14 @@ static int handle_smart_batt_message(int val)
 	return 0;
 }
 
-static int get_smart_batt_message(void)
+static int get_smart_batt_message(struct smart_charge_info *info)
 {
-	struct smart_charge_info *info = global_smartchg_info;
 
 	return info->smart_batt_val;
 }
 
-static int handle_smart_night_message(int val)
+static int handle_smart_night_message(struct smart_charge_info *info, int val)
 {
-	struct smart_charge_info *info = global_smartchg_info;
 
 	info->smart_night_val = val;
 	mca_log_info("smart_night_val is %d\n", !!val);
@@ -760,9 +952,8 @@ static int handle_smart_night_message(int val)
 	return 0;
 }
 
-static int get_smart_night_message(void)
+static int get_smart_night_message(struct smart_charge_info *info)
 {
-	struct smart_charge_info *info = global_smartchg_info;
 
 	return info->smart_night_val;
 }
@@ -834,6 +1025,9 @@ static int smart_charge_thermal_notifier_cb(struct notifier_block *nb,
 {
 	struct smart_charge_info *info =
 		container_of(nb, struct smart_charge_info, thermal_nb);
+
+	if (info && READ_ONCE(info->stopping))
+		return NOTIFY_DONE;
 
 	switch (event) {
 	case MCA_EVENT_THERMAL_BOARD_TEMP_CHANGE:
@@ -1006,6 +1200,89 @@ static void smart_charge_handle_mishow_config(struct smart_charge_info *info)
 		smartcharging_handle_algorithm_conflict(info);
 }
 
+static int smart_charge_batt_safe_reset(void)
+{
+	u8 serial[CHARGER_PARTITION_BATT_SN_LENGTH] = { 0 };
+	int ret;
+
+	ret = charger_partition_write_batt_safe_ilim(0);
+	if (ret)
+		return ret;
+	ret = charger_partition_write_batt_safe_vlim(0);
+	if (ret)
+		return ret;
+	return charger_partition_write_batt_emerg_sn(serial);
+}
+
+static int smart_charge_set_batt_safe_level(struct smart_charge_info *info,
+					  int level)
+{
+	int params[3];
+	int ret = 0;
+
+	if (!info->support_batt_safe_lvl)
+		return 0;
+	if (level < SMART_BATT_SAFE_LEVEL_RESET ||
+	    level >= SMART_BATT_SAFE_LEVEL_MAX_INDEX)
+		return -EINVAL;
+
+	mutex_lock(&info->batt_safe_lock);
+	if (level == SMART_BATT_SAFE_LEVEL_RESET) {
+		/* Stock reset clears persistent limits, not the active votes. */
+		ret = smart_charge_batt_safe_reset();
+	} else {
+		info->batt_safe_lvl = level;
+		if (!info->curr_max_voter)
+			info->curr_max_voter = mca_find_votable("curr_max");
+		params[0] = level;
+		params[1] = mca_get_client_vote(info->smartchg_delta_fv_voter,
+					      "batt_safe");
+		params[2] = mca_get_client_vote(info->curr_max_voter,
+					      "batt_safe");
+		mca_charge_mievent_report(CHARGE_DFX_BATT_SAFE_LVL, params,
+					 ARRAY_SIZE(params));
+	}
+	mutex_unlock(&info->batt_safe_lock);
+	return ret;
+}
+
+static int smart_charge_set_batt_safe_vlim(struct smart_charge_info *info,
+					 int vlim)
+{
+	int ret;
+
+	if (!info->support_batt_safe_lvl)
+		return 0;
+	if (vlim < 0 || vlim > U16_MAX)
+		return -EINVAL;
+
+	mutex_lock(&info->batt_safe_lock);
+	ret = charger_partition_write_batt_safe_vlim(vlim);
+	if (!ret)
+		info->batt_safe_vlim = vlim;
+	mutex_unlock(&info->batt_safe_lock);
+	return ret;
+}
+
+static void smart_charge_handle_batt_safe(struct smart_charge_info *info)
+{
+	int ret;
+
+	if (!info->support_batt_safe_lvl || !info->batt_safe_active)
+		return;
+
+	mutex_lock(&info->batt_safe_lock);
+	if (!info->batt_safe_vlim_loaded && !info->batt_safe_vlim) {
+		ret = charger_partition_read_batt_safe_vlim(&info->batt_safe_vlim);
+		if (!ret)
+			info->batt_safe_vlim_loaded = true;
+	}
+	if (info->batt_safe_vlim > 0)
+		mca_vote(info->smartchg_delta_fv_voter, "batt_safe", true,
+			 info->batt_safe_vlim);
+	mutex_unlock(&info->batt_safe_lock);
+}
+
 static void smart_charge_workfunc(struct work_struct *work)
 {
 	struct smart_charge_info *info = container_of(
@@ -1015,10 +1292,14 @@ static void smart_charge_workfunc(struct work_struct *work)
 
 	//To-Do
 	//Battery status monitoring work_func
+	if (info && READ_ONCE(info->stopping))
+		return;
+
 	if (!info->online) {
 		mca_log_err("adapter is plugout\n");
 		return;
 	}
+	smart_charge_handle_batt_safe(info);
 	//battery health4.0 cyclecount decrease ichg
 	strategy_class_fg_ops_get_cyclecount(&info->cycle_count);
 	for (int i = 0; i < CC_ICHG_MAX_GROUP; i++) {
@@ -1051,6 +1332,9 @@ static void smart_charge_sense_chg_workfunc(struct work_struct *work)
 	struct smart_charge_info *info = container_of(
 		work, struct smart_charge_info, smart_sense_chg_work.work);
 
+	if (info && READ_ONCE(info->stopping))
+		return;
+
 	if (!info)
 		return;
 
@@ -1060,6 +1344,9 @@ static void smart_charge_sense_chg_workfunc(struct work_struct *work)
 static int mca_smart_charge_process_event(int event, int value, void *data)
 {
 	struct smart_charge_info *info = data;
+
+	if (info && READ_ONCE(info->stopping))
+		return 0;
 
 	if (!info)
 		return -1;
@@ -1093,6 +1380,12 @@ static int mca_smart_charge_process_event(int event, int value, void *data)
 		info->ignore_upload.AsUINT32 = 0;
 		smart_charge_set_soc_limit(info->soc_limit_enable);
 		break;
+	case MCA_EVENT_BATT_SAFE_LVL:
+		if (info->support_batt_safe_lvl) {
+			info->batt_safe_active = true;
+			schedule_delayed_work(&info->smart_charge_work, 0);
+		}
+		break;
 	case MCA_EVENT_BATTERY_DTPT:
 		if (value)
 			mca_vote(info->smartchg_delta_fv_voter, "dtpt", true,
@@ -1108,12 +1401,12 @@ static int mca_smart_charge_process_event(int event, int value, void *data)
 	return 0;
 }
 
-static int smart_charge_fv_control(struct mca_votable *votable, void *data,
-				   int effective_result,
-				   const char *effective_client)
+static int smart_charge_fv_control_srcu_locked(struct mca_votable *votable, void *data,
+					       int effective_result,
+					       const char *effective_client)
 {
 	struct smart_charge_info *info = data;
-	static struct mca_smartchg_if_ops *if_ops;
+	const struct mca_smartchg_if_ops *if_ops;
 
 	if (!data)
 		return -1;
@@ -1132,12 +1425,25 @@ static int smart_charge_fv_control(struct mca_votable *votable, void *data,
 	return 0;
 }
 
-static int smart_charge_ichg_control(struct mca_votable *votable, void *data,
-				     int effective_result,
-				     const char *effective_client)
+static int smart_charge_fv_control(struct mca_votable *votable, void *data,
+				   int effective_result,
+				   const char *effective_client)
+{
+	int idx, ret;
+
+	idx = srcu_read_lock(&smart_charge_provider_srcu);
+	ret = smart_charge_fv_control_srcu_locked(votable, data, effective_result,
+						  effective_client);
+	srcu_read_unlock(&smart_charge_provider_srcu, idx);
+	return ret;
+}
+
+static int smart_charge_ichg_control_srcu_locked(struct mca_votable *votable, void *data,
+						 int effective_result,
+						 const char *effective_client)
 {
 	struct smart_charge_info *info = data;
-	static struct mca_smartchg_if_ops *if_ops;
+	const struct mca_smartchg_if_ops *if_ops;
 
 	if (!data)
 		return -1;
@@ -1158,11 +1464,24 @@ static int smart_charge_ichg_control(struct mca_votable *votable, void *data,
 	return 0;
 }
 
-static int smart_charge_set_fcc_control(struct mca_votable *votable, void *data,
-					int effective_result,
-					const char *effective_client)
+static int smart_charge_ichg_control(struct mca_votable *votable, void *data,
+				     int effective_result,
+				     const char *effective_client)
 {
-	static struct mca_smartchg_if_ops *if_ops;
+	int idx, ret;
+
+	idx = srcu_read_lock(&smart_charge_provider_srcu);
+	ret = smart_charge_ichg_control_srcu_locked(votable, data, effective_result,
+						    effective_client);
+	srcu_read_unlock(&smart_charge_provider_srcu, idx);
+	return ret;
+}
+
+static int smart_charge_set_fcc_control_srcu_locked(struct mca_votable *votable, void *data,
+						    int effective_result,
+						    const char *effective_client)
+{
+	const struct mca_smartchg_if_ops *if_ops;
 
 	if (!data)
 		return -1;
@@ -1179,33 +1498,61 @@ static int smart_charge_set_fcc_control(struct mca_votable *votable, void *data,
 	return 0;
 }
 
+static int smart_charge_set_fcc_control(struct mca_votable *votable, void *data,
+					int effective_result,
+					const char *effective_client)
+{
+	int idx, ret;
+
+	idx = srcu_read_lock(&smart_charge_provider_srcu);
+	ret = smart_charge_set_fcc_control_srcu_locked(votable, data, effective_result,
+						       effective_client);
+	srcu_read_unlock(&smart_charge_provider_srcu, idx);
+	return ret;
+}
+
+static void smart_charge_destroy_voters(struct smart_charge_info *info)
+{
+	if (!IS_ERR_OR_NULL(info->smartchg_set_fcc_voter))
+		mca_destroy_votable(info->smartchg_set_fcc_voter);
+	if (!IS_ERR_OR_NULL(info->smartchg_delta_ichg_voter))
+		mca_destroy_votable(info->smartchg_delta_ichg_voter);
+	if (!IS_ERR_OR_NULL(info->smartchg_delta_fv_voter))
+		mca_destroy_votable(info->smartchg_delta_fv_voter);
+	info->smartchg_set_fcc_voter = NULL;
+	info->smartchg_delta_ichg_voter = NULL;
+	info->smartchg_delta_fv_voter = NULL;
+}
+
 static int smart_charge_init_voter(struct smart_charge_info *info)
 {
+	int ret;
+
 	info->smartchg_delta_fv_voter = mca_create_votable(
 		"smartchg_delta_fv", MCA_VOTE_MAX, smart_charge_fv_control,
 		SMART_CHARGE_DELTA_FV_DEFAULT_VALUE, info);
 	if (IS_ERR(info->smartchg_delta_fv_voter)) {
-		mca_log_err("smartchg_delta_fv voteable failed\n");
-		return -1;
+		ret = PTR_ERR(info->smartchg_delta_fv_voter);
+		goto error;
 	}
-
 	info->smartchg_delta_ichg_voter = mca_create_votable(
 		"smartchg_delta_ichg", MCA_VOTE_MAX, smart_charge_ichg_control,
 		SMART_CHARGE_DELTA_ICHG_DEFAULT_VALUE, info);
 	if (IS_ERR(info->smartchg_delta_ichg_voter)) {
-		mca_log_err("smartchg_delta_ichg voteable failed\n");
-		return -1;
+		ret = PTR_ERR(info->smartchg_delta_ichg_voter);
+		goto error;
 	}
-
 	info->smartchg_set_fcc_voter = mca_create_votable(
 		"smartchg_set_fcc", MCA_VOTE_MIN, smart_charge_set_fcc_control, 0,
 		info);
 	if (IS_ERR(info->smartchg_set_fcc_voter)) {
-		mca_log_err("smartchg_fcc_voter voteable failed\n");
-		return -1;
+		ret = PTR_ERR(info->smartchg_set_fcc_voter);
+		goto error;
 	}
-
 	return 0;
+error:
+	smart_charge_destroy_voters(info);
+	return ret;
 }
 
 static ssize_t smart_charge_sysfs_show(struct device *dev,
@@ -1229,15 +1576,15 @@ static ssize_t smart_charge_sysfs_show(struct device *dev,
 
 	switch (attr_info->sysfs_attr_name) {
 	case MCA_PROP_SMARTCHG:
-		val = get_smart_chg_message();
+		val = get_smart_chg_message(info);
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_PROP_SMARTBATT:
-		val = get_smart_batt_message();
+		val = get_smart_batt_message(info);
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_PROP_SMARTNIGHT:
-		val = get_smart_night_message();
+		val = get_smart_night_message(info);
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_PROP_SMARTCHG_FV:
@@ -1270,6 +1617,14 @@ static ssize_t smart_charge_sysfs_show(struct device *dev,
 	case MCA_PROP_BOARD_TEMP:
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", info->board_temp);
 		break;
+	case MCA_PROP_BATT_SAFE_LVL:
+		count = scnprintf(buf, PAGE_SIZE, "%d\n",
+				  READ_ONCE(info->batt_safe_lvl));
+		break;
+	case MCA_PROP_BATT_SAFE_VLIM:
+		count = scnprintf(buf, PAGE_SIZE, "%d\n",
+				  READ_ONCE(info->batt_safe_vlim));
+		break;
 	case MCA_PROP_SMART_SIC_MODE:
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", info->smart_sic_mode);
 		break;
@@ -1287,6 +1642,7 @@ static ssize_t smart_charge_sysfs_store(struct device *dev,
 	struct mca_sysfs_attr_info *attr_info;
 	struct smart_charge_info *info = dev_get_drvdata(dev);
 	int val;
+	int ret = 0;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 					  smartchg_sysfs_field_tbl,
@@ -1304,13 +1660,13 @@ static ssize_t smart_charge_sysfs_store(struct device *dev,
 
 	switch (attr_info->sysfs_attr_name) {
 	case MCA_PROP_SMARTCHG:
-		smartcharging_receive_control_message(val);
+		smartcharging_receive_control_message(info, val);
 		break;
 	case MCA_PROP_SMARTBATT:
-		handle_smart_batt_message(val);
+		handle_smart_batt_message(info, val);
 		break;
 	case MCA_PROP_SMARTNIGHT:
-		handle_smart_night_message(val);
+		handle_smart_night_message(info, val);
 		break;
 	case MCA_PROP_SMARTCHG_FV:
 		val = val * info->cell_type;
@@ -1319,6 +1675,12 @@ static ssize_t smart_charge_sysfs_store(struct device *dev,
 	case MCA_PROP_SMARTCHG_ICHG:
 		mca_vote(info->smartchg_delta_ichg_voter, "smart_chg", true,
 			 val);
+		break;
+	case MCA_PROP_BATT_SAFE_LVL:
+		ret = smart_charge_set_batt_safe_level(info, val);
+		break;
+	case MCA_PROP_BATT_SAFE_VLIM:
+		ret = smart_charge_set_batt_safe_vlim(info, val);
 		break;
 	case MCA_PROP_SCENE:
 		mca_smartchg_set_scene(val);
@@ -1329,6 +1691,9 @@ static ssize_t smart_charge_sysfs_store(struct device *dev,
 	default:
 		break;
 	}
+
+	if (ret)
+		return ret;
 
 	mca_log_info("set the %d value = %d\n", attr_info->sysfs_attr_name,
 		     val);
@@ -1350,93 +1715,128 @@ static void smart_charge_sysfs_remove_group(struct device *dev)
 				    &smartchg_sysfs_attr_group);
 }
 
-static int smart_charge_handle_baa_data(struct smart_charge_info *info)
+static int smart_charge_validate_basp(const char *data, size_t len)
 {
-	struct smart_basp_header *basp_header =
-		(struct smart_basp_header *)info->mmap_addr;
-	struct smart_batt_spec *pbatt_spec = NULL;
-	static struct mca_smartchg_if_ops *if_ops;
-	int offset = 0;
+	struct smart_basp_header header;
+	struct smart_batt_spec spec;
+	u32 jeita_count[2], spec_count[4];
+	size_t offset = sizeof(header), size;
+	u32 group, i;
 
-	if (!basp_header) {
-		mca_log_err("mmap_addr is NULL\n");
-		return -1;
+	if (!data || len < sizeof(header) || len > MAX_MMAP_SIZE)
+		return -EINVAL;
+	memcpy(&header, data, sizeof(header));
+	if (header.total_len != len)
+		return -EINVAL;
+	jeita_count[0] = header.jeita_ffc_term_size;
+	jeita_count[1] = header.jeita_normal_term_size;
+	for (group = 0; group < ARRAY_SIZE(jeita_count); group++) {
+		if (jeita_count[group] >
+		    (len - offset) / sizeof(struct smart_batt_jeita_term_para))
+			return -EINVAL;
+		offset += jeita_count[group] *
+			  sizeof(struct smart_batt_jeita_term_para);
 	}
-
-#if 0
-	int *raw = (int *)(info->mmap_addr);
-	for (int i = 0; i < basp_header->total_len / sizeof(int) - 10; i += 10) {
-		mca_log_err("raw[%d]: %d, %d, %d, %d, %d, %d, %d, %d, %d, %d\n",
-			i, raw[i], raw[i + 1], raw[i + 2], raw[i + 3], raw[i + 4],
-			raw[i + 5], raw[i + 6], raw[i + 7], raw[i + 8], raw[i + 9]);
+	spec_count[0] = header.wired_ffc_size;
+	spec_count[1] = header.wired_normal_size;
+	spec_count[2] = header.wls_ffc_size;
+	spec_count[3] = header.wls_normal_size;
+	for (group = 0; group < ARRAY_SIZE(spec_count); group++) {
+		for (i = 0; i < spec_count[group]; i++) {
+			if (len - offset < offsetof(struct smart_batt_spec, steps))
+				return -EINVAL;
+			memcpy(&spec, data + offset,
+			       offsetof(struct smart_batt_spec, steps));
+			offset += offsetof(struct smart_batt_spec, steps);
+			if (!spec.step_size || spec.step_size > 8)
+				return -EINVAL;
+			size = spec.step_size * sizeof(struct smart_batt_spec_curve);
+			if (size > len - offset)
+				return -EINVAL;
+			offset += size;
+		}
 	}
-#endif
-
-	// update buck para
-	offset = sizeof(struct smart_basp_header);
-	if_ops = mca_smartchg_if_get_ops(MCA_SMARTCHG_IF_CHG_TYPE_JEITA);
-	if (!if_ops || !if_ops->update_baa_para) {
-		mca_log_err("jeita update_baa_para is null\n");
-	} else {
-		mca_log_err("jeita update_baa_para offset: %d, size: %d/%d\n",
-			    offset, basp_header->jeita_ffc_term_size,
-			    basp_header->jeita_normal_term_size);
-		if_ops->update_baa_para(if_ops->data, info->mmap_addr + offset,
-					basp_header->jeita_ffc_term_size,
-					basp_header->jeita_normal_term_size);
-	}
-
-	// get wired para offset
-	offset += basp_header->jeita_ffc_term_size *
-		  sizeof(struct smart_batt_jeita_term_para);
-	offset += basp_header->jeita_normal_term_size *
-		  sizeof(struct smart_batt_jeita_term_para);
-
-	// update wired para
-	if_ops = mca_smartchg_if_get_ops(MCA_SMARTCHG_IF_CHG_TYPE_QC);
-	if (!if_ops || !if_ops->update_baa_para) {
-		mca_log_err("wired qc update_baa_para is null\n");
-	} else {
-		mca_log_err(
-			"wired qc update_baa_para offset: %d, size: %d/%d\n",
-			offset, basp_header->wired_ffc_size,
-			basp_header->wired_normal_size);
-		if_ops->update_baa_para(if_ops->data, info->mmap_addr + offset,
-					basp_header->wired_ffc_size,
-					basp_header->wired_normal_size);
-	}
-
-	// get wls para offset
-	for (int i = 0; i < basp_header->wired_ffc_size; i++) {
-		pbatt_spec =
-			(struct smart_batt_spec *)(info->mmap_addr + offset);
-		offset += offsetof(struct smart_batt_spec, steps) +
-			  pbatt_spec->step_size *
-				  sizeof(struct smart_batt_spec_curve);
-	}
-	for (int i = 0; i < basp_header->wired_normal_size; i++) {
-		pbatt_spec =
-			(struct smart_batt_spec *)(info->mmap_addr + offset);
-		offset += offsetof(struct smart_batt_spec, steps) +
-			  pbatt_spec->step_size *
-				  sizeof(struct smart_batt_spec_curve);
-	}
-
-	// update wls para
-	if_ops = mca_smartchg_if_get_ops(MCA_SMARTCHG_IF_CHG_TYPE_WL_QC);
-	if (!if_ops || !if_ops->update_baa_para) {
-		mca_log_err("wls qc update_baa_para is null\n");
-	} else {
-		mca_log_err("wls qc update_baa_para offset: %d, size: %d/%d\n",
-			    offset, basp_header->wls_ffc_size,
-			    basp_header->wls_normal_size);
-		if_ops->update_baa_para(if_ops->data, info->mmap_addr + offset,
-					basp_header->wls_ffc_size,
-					basp_header->wls_normal_size);
-	}
-
 	return 0;
 }
+
+static int smart_charge_handle_baa_data_srcu_locked(struct smart_charge_info *info)
+{
+	struct smart_basp_header header;
+	const struct mca_smartchg_if_ops *ops[3] = { NULL };
+	void *plans[3] = { NULL };
+	u32 offsets[3], ffc[3], normal[3], steps;
+	int types[3] = { MCA_SMARTCHG_IF_CHG_TYPE_QC,
+			 MCA_SMARTCHG_IF_CHG_TYPE_WL_QC,
+			 MCA_SMARTCHG_IF_CHG_TYPE_JEITA };
+	size_t offset;
+	int i, ret;
+	u32 j;
+
+	if (!info || !info->mmap_addr)
+		return -EINVAL;
+	memcpy(&header, info->mmap_addr, sizeof(header));
+	ret = smart_charge_validate_basp(info->mmap_addr, header.total_len);
+	if (ret)
+		return ret;
+	offsets[2] = sizeof(header);
+	ffc[2] = header.jeita_ffc_term_size;
+	normal[2] = header.jeita_normal_term_size;
+	offset = sizeof(header) + (ffc[2] + normal[2]) *
+		sizeof(struct smart_batt_jeita_term_para);
+	offsets[0] = offset;
+	ffc[0] = header.wired_ffc_size;
+	normal[0] = header.wired_normal_size;
+	for (j = 0; j < ffc[0] + normal[0]; j++) {
+		memcpy(&steps, info->mmap_addr + offset +
+		       offsetof(struct smart_batt_spec, step_size), sizeof(steps));
+		offset += offsetof(struct smart_batt_spec, steps) +
+			steps * sizeof(struct smart_batt_spec_curve);
+	}
+	offsets[1] = offset;
+	ffc[1] = header.wls_ffc_size;
+	normal[1] = header.wls_normal_size;
+	/* Wired readers can query JEITA, so take its guard last. */
+	for (i = 0; i < ARRAY_SIZE(ops); i++) {
+		if (!ffc[i] && !normal[i])
+			continue;
+		ops[i] = mca_smartchg_if_get_ops(types[i]);
+		if (!ops[i] || !ops[i]->prepare_baa_para ||
+		    !ops[i]->commit_baa_para || !ops[i]->finish_baa_para) {
+			ret = -EOPNOTSUPP;
+			goto abort;
+		}
+		plans[i] = ops[i]->prepare_baa_para(ops[i]->data,
+				info->mmap_addr + offsets[i], ffc[i], normal[i]);
+		if (IS_ERR(plans[i])) {
+			ret = PTR_ERR(plans[i]);
+			plans[i] = NULL;
+			goto abort;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(ops); i++)
+		if (plans[i])
+			ops[i]->commit_baa_para(ops[i]->data, plans[i]);
+	for (i = ARRAY_SIZE(ops) - 1; i >= 0; i--)
+		if (plans[i])
+			ops[i]->finish_baa_para(ops[i]->data, plans[i], true);
+	return 0;
+abort:
+	while (--i >= 0)
+		if (plans[i])
+			ops[i]->finish_baa_para(ops[i]->data, plans[i], false);
+	return ret;
+}
+
+static int smart_charge_handle_baa_data(struct smart_charge_info *info)
+{
+	int idx, ret;
+
+	idx = srcu_read_lock(&smart_charge_provider_srcu);
+	ret = smart_charge_handle_baa_data_srcu_locked(info);
+	srcu_read_unlock(&smart_charge_provider_srcu, idx);
+	return ret;
+}
+
 
 static int smart_charge_cal_checksum(struct smart_charge_info *info)
 {
@@ -1445,10 +1845,11 @@ static int smart_charge_cal_checksum(struct smart_charge_info *info)
 	size_t i = 0;
 	size_t total_len;
 	char *temp_buff = info->mmap_addr;
-	size_t buffer_size = info->mmap_size;
+	size_t buffer_size = info->map_flag ? info->mmap_size : PAGE_SIZE;
 
-	if (!temp_buff) {
-		mca_log_err("mmap_addr is NULL\n");
+	if (!temp_buff || buffer_size < sizeof(struct smart_basp_header) ||
+	    buffer_size > PAGE_SIZE) {
+		mca_log_err("Invalid BASP buffer\n");
 		return -1;
 	}
 
@@ -1467,7 +1868,7 @@ static int smart_charge_cal_checksum(struct smart_charge_info *info)
 		    basp_header->wls_ffc_size, basp_header->wls_normal_size);
 
 	total_len = basp_header->total_len;
-	if ((total_len > buffer_size && info->map_flag) ||
+	if (total_len > buffer_size || total_len > MAX_MMAP_SIZE ||
 	    total_len < sizeof(struct smart_basp_header)) {
 		mca_log_err("Invalid total_len: %zu\n", total_len);
 		kfree(basp_header);
@@ -1488,141 +1889,155 @@ static int smart_charge_cal_checksum(struct smart_charge_info *info)
 	return 0;
 }
 
-static void smart_charge_handle_mmap_data(struct smart_charge_info *info)
+static int smart_charge_handle_mmap_data(struct smart_charge_info *info)
 {
-	if (!info->mmap_addr || (!info->mmap_size && info->map_flag)) {
-		mca_log_err("Invalid mmap buffer\n");
-		goto out;
-	}
-	if (smart_charge_cal_checksum(info)) {
-		mca_log_err("checksum failed\n");
-		goto out;
-	}
+	int ret = -EINVAL;
 
+	if (!info->mmap_addr || (!info->mmap_size && info->map_flag))
+		goto out;
+	ret = smart_charge_cal_checksum(info);
+	if (ret)
+		goto out;
 	if (info->enable_fv_dec_by_cc)
-		smart_charge_handle_baa_data(info);
-
+		ret = smart_charge_handle_baa_data(info);
 out:
+	if (ret)
+		mca_log_err("BAA update rejected: %d\n", ret);
 	info->map_flag = 0;
 	if (info->mmap_addr) {
-		kfree(info->mmap_addr);
+		free_page((unsigned long)info->mmap_addr);
 		info->mmap_addr = NULL;
 		info->mmap_size = 0;
 	}
+	return ret;
 }
 
 static int smart_charge_file_open(struct inode *inode, struct file *filp)
 {
-	struct smart_charge_info *info = NULL;
+	struct smart_charge_basp_device *basp =
+		container_of(inode->i_cdev, struct smart_charge_basp_device, cdev);
+	int ret = 0;
 
-	info = container_of(inode->i_cdev, struct smart_charge_info, pri_dev);
-	if (info->mmap_addr)
-		return 0;
-
-	info->mmap_addr = kzalloc(PAGE_SIZE, GFP_KERNEL);
-	if (!info->mmap_addr)
-		return -1;
-
-	mca_log_err("malloc memery succ\n");
-	filp->private_data = info;
-
-	return 0;
+	/* The cdev's parent reference keeps basp alive while open is pending. */
+	mutex_lock(&basp->lock);
+	if (!basp->info || READ_ONCE(basp->info->stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (basp->mmap_addr) {
+		ret = -EBUSY;
+		goto out;
+	}
+	basp->mmap_addr = (char *)get_zeroed_page(GFP_KERNEL);
+	if (!basp->mmap_addr) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	basp->map_flag = 0;
+	basp->mmap_size = 0;
+	get_device(&basp->dev);
+	filp->private_data = basp;
+out:
+	mutex_unlock(&basp->lock);
+	return ret;
 }
 
 static int smart_charge_file_close(struct inode *inode, struct file *filp)
 {
-	struct smart_charge_info *info = NULL;
+	struct smart_charge_basp_device *basp = filp->private_data;
+	struct smart_charge_info *info;
+	int ret = 0;
 
-	info = container_of(inode->i_cdev, struct smart_charge_info, pri_dev);
-	if (!info) {
-		mca_log_err("Failed to get smart_charge_info from cdev\n");
+	if (!basp)
 		return -EINVAL;
+
+	/* The last mapped VMA releases its file reference before this runs. */
+	mutex_lock(&basp->lock);
+	info = basp->info;
+	if (basp->mmap_addr) {
+		if (info && !READ_ONCE(info->stopping)) {
+			info->mmap_addr = basp->mmap_addr;
+			info->mmap_size = basp->mmap_size;
+			info->map_flag = basp->map_flag;
+			ret = smart_charge_handle_mmap_data(info);
+		} else {
+			/* Retired sessions must not apply curves to other drivers. */
+			free_page((unsigned long)basp->mmap_addr);
+		}
+		basp->mmap_addr = NULL;
+		basp->mmap_size = 0;
+		basp->map_flag = 0;
 	}
-
-	if (info && info->mmap_addr)
-		smart_charge_handle_mmap_data(info);
-	mca_log_err("release memery succ\n");
-
-	return 0;
+	filp->private_data = NULL;
+	mutex_unlock(&basp->lock);
+	put_device(&basp->dev);
+	return ret;
 }
 
 static int smart_charge_mmap(struct file *filp, struct vm_area_struct *vma)
 {
-	struct smart_charge_info *info = filp->private_data;
+	struct smart_charge_basp_device *basp = filp->private_data;
 	unsigned long size = vma->vm_end - vma->vm_start;
 	int ret;
 
-	if (size > MAX_MMAP_SIZE) {
-		mca_log_err("mmap size %lu exceeds limit %d\n", size,
-			    MAX_MMAP_SIZE);
+	if (!basp || size != PAGE_SIZE || size > MAX_MMAP_SIZE || vma->vm_pgoff)
 		return -EINVAL;
-	}
 
-	if (!info || !info->mmap_addr || info->map_flag) {
-		mca_log_err("map addr error\n");
-		return -1;
+	mutex_lock(&basp->lock);
+	if (!basp->info || READ_ONCE(basp->info->stopping)) {
+		ret = -ENODEV;
+		goto out;
 	}
-	if (vma->vm_end - vma->vm_start > PAGE_SIZE) {
-		mca_log_err("map addr len error\n");
-		return -1;
+	if (!basp->mmap_addr) {
+		ret = -EINVAL;
+		goto out;
 	}
-
-	info->mmap_size = size;
+	if (basp->map_flag) {
+		ret = -EBUSY;
+		goto out;
+	}
 	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
 	ret = remap_pfn_range(vma, vma->vm_start,
-			      virt_to_phys(info->mmap_addr) >> PAGE_SHIFT,
-			      vma->vm_end - vma->vm_start, vma->vm_page_prot);
-
-	mca_log_err("vma start 0x%x, prot %d\n", vma->vm_start,
-		    vma->vm_page_prot);
-	info->map_flag = 1;
-
-	if (ret)
-		mca_log_err("remap pfn failed %d\n", ret);
-
+			      virt_to_phys(basp->mmap_addr) >> PAGE_SHIFT,
+			      size, vma->vm_page_prot);
+	if (!ret) {
+		basp->mmap_size = size;
+		basp->map_flag = 1;
+	}
+out:
+	mutex_unlock(&basp->lock);
 	return ret;
 }
 
 static long smart_charge_ioctl(struct file *file, unsigned int cmd,
 			       unsigned long arg)
 {
-	struct smart_charge_info *info = file->private_data;
-	int ret;
-	int err = 0;
+	struct smart_charge_basp_device *basp = file->private_data;
+	char *data;
+	int ret = 0;
 
-#if (KERNEL_VERSION(5, 0, 0) > LINUX_VERSION_CODE)
-	if (_IOC_DIR(cmd) & _IOC_READ)
-		err = !access_ok(VERIFY_WRITE, (void __user *)arg,
-				 _IOC_SIZE(cmd));
-	else if (_IOC_DIR(cmd) & _IOC_WRITE)
-		err = !access_ok(VERIFY_READ, (void __user *)arg,
-				 _IOC_SIZE(cmd));
-#else
-	if (_IOC_DIR(cmd) & _IOC_READ)
-		err = !access_ok((void *)arg, _IOC_SIZE(cmd));
-	else if (_IOC_DIR(cmd) & _IOC_WRITE)
-		err = !access_ok((void *)arg, _IOC_SIZE(cmd));
-#endif
-	if (err)
-		return -EFAULT;
-
-	switch (cmd) {
-	case SMARTCHG_DATA_CMD:
-		if (!info->mmap_addr) {
-			mca_log_err("mmap addr is null\n");
-			return -EINVAL;
-		}
-		ret = copy_from_user(info->mmap_addr, (void __user *)arg,
-				     PAGE_SIZE);
-		mca_log_info("data ret = %d\n", ret);
-		if (ret)
-			return -EINVAL;
-		break;
-	default:
-		mca_log_err("invalid cmd\n");
+	if (!basp || cmd != SMARTCHG_DATA_CMD)
 		return -EINVAL;
+
+	mutex_lock(&basp->lock);
+	if (!basp->info || READ_ONCE(basp->info->stopping)) {
+		ret = -ENODEV;
+		goto out;
 	}
-	return 0;
+	if (!basp->mmap_addr) {
+		ret = -EINVAL;
+		goto out;
+	}
+	data = memdup_user((void __user *)arg, PAGE_SIZE);
+	if (IS_ERR(data)) {
+		ret = PTR_ERR(data);
+		goto out;
+	}
+	memcpy(basp->mmap_addr, data, PAGE_SIZE);
+	kfree(data);
+out:
+	mutex_unlock(&basp->lock);
+	return ret;
 }
 
 static int smart_charge_panel_notifier_cb(struct notifier_block *nb,
@@ -1631,6 +2046,9 @@ static int smart_charge_panel_notifier_cb(struct notifier_block *nb,
 	struct smart_charge_info *info =
 		container_of(nb, struct smart_charge_info, panel_nb);
 	int tmp = 0;
+
+	if (info && READ_ONCE(info->stopping))
+		return NOTIFY_DONE;
 
 	switch (event) {
 	case MCA_EVENT_PANEL_SCREEN_STATE_CHANGE:
@@ -1658,6 +2076,59 @@ static const struct file_operations g_smt_chg_file_ops = {
 	.unlocked_ioctl = smart_charge_ioctl,
 };
 
+static void smart_charge_basp_release(struct device *dev)
+{
+	struct smart_charge_basp_device *basp =
+		container_of(dev, struct smart_charge_basp_device, dev);
+
+	if (basp->mmap_addr)
+		free_page((unsigned long)basp->mmap_addr);
+	kfree(basp);
+}
+
+static int smart_charge_basp_create(struct smart_charge_info *info)
+{
+	struct smart_charge_basp_device *basp;
+	int ret;
+
+	basp = kzalloc(sizeof(*basp), GFP_KERNEL);
+	if (!basp)
+		return -ENOMEM;
+	mutex_init(&basp->lock);
+	device_initialize(&basp->dev);
+	basp->dev.release = smart_charge_basp_release;
+	basp->dev.class = info->smart_charge_class;
+	basp->dev.devt = info->dev_num;
+	ret = dev_set_name(&basp->dev, "smart_charge_cdev");
+	if (ret)
+		goto put;
+	cdev_init(&basp->cdev, &g_smt_chg_file_ops);
+	basp->cdev.owner = THIS_MODULE;
+	/* Opens are rejected until probe attaches info after all setup succeeds. */
+	ret = cdev_device_add(&basp->cdev, &basp->dev);
+	if (ret)
+		goto put;
+	info->basp = basp;
+	return 0;
+put:
+	put_device(&basp->dev);
+	return ret;
+}
+
+static void smart_charge_basp_destroy(struct smart_charge_info *info)
+{
+	struct smart_charge_basp_device *basp = info->basp;
+
+	/* Serialize detach with ioctl, mmap and final close/BAA application. */
+	mutex_lock(&basp->lock);
+	WRITE_ONCE(info->stopping, true);
+	basp->info = NULL;
+	mutex_unlock(&basp->lock);
+	cdev_device_del(&basp->cdev, &basp->dev);
+	info->basp = NULL;
+	put_device(&basp->dev);
+}
+
 static int smart_charge_parse_dt(struct smart_charge_info *info)
 {
 	struct device_node *node = info->dev->of_node;
@@ -1670,6 +2141,8 @@ static int smart_charge_parse_dt(struct smart_charge_info *info)
 	mca_parse_dts_u32(node, "enable_fv_dec_by_cc",
 			  &info->enable_fv_dec_by_cc, 0);
 	mca_parse_dts_u32(node, "support_csd", &info->support_csd, 0);
+	info->support_batt_safe_lvl =
+		of_property_read_bool(node, "support_batt_safe_lvl");
 	info->support_sensechg_v2 =
 		of_property_read_bool(node, "support_sensechg_v2");
 	info->support_cc_ichg = of_property_read_bool(node, "support_cc_ichg");
@@ -1756,119 +2229,137 @@ static int smart_charge_parse_dt(struct smart_charge_info *info)
 	return 0;
 }
 
+static void smart_charge_cancel_work(struct smart_charge_info *info)
+{
+	cancel_delayed_work_sync(&info->smart_charge_work);
+	cancel_delayed_work_sync(&info->smart_sense_chg_work);
+	cancel_delayed_work_sync(&info->smart_soc_limit_work);
+}
+
 static int smart_charge_probe(struct platform_device *pdev)
 {
 	struct smart_charge_info *info;
-	static int probe_cnt;
-	int ret = 0, online = 0, wireless_online = 0;
+	int ret, online = 0, wireless_online = 0;
 
-	mca_log_info("probe_cnt = %d\n", ++probe_cnt);
+	/* The voter and cdev names belong to one smart-charge instance. */
+	mutex_lock(&smart_charge_probe_lock);
+	if (rcu_access_pointer(global_smartchg_info)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
 	if (!info) {
-		mca_log_err("out of memory\n");
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto unlock;
 	}
-
+	mutex_init(&info->batt_safe_lock);
 	info->dev = &pdev->dev;
-	platform_set_drvdata(pdev, info);
-	global_smartchg_info = info;
-	ret = smart_charge_parse_dt(info);
-	if (ret) {
-		mca_log_err("parse dt failed\n");
-		return -1;
-	}
-	smart_charge_sysfs_create_group(info->dev);
-	ret = smart_charge_init_voter(info);
-	if (ret) {
-		mca_log_err("init voter err\n");
-		return -1;
-	}
-
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_SMARTCHG,
-					mca_smart_charge_process_event, NULL,
-					NULL, info);
-
-	info->panel_nb.notifier_call = smart_charge_panel_notifier_cb;
-	mca_event_block_notify_register(MCA_EVENT_TYPE_PANEL, &info->panel_nb);
-
-	info->thermal_nb.notifier_call = smart_charge_thermal_notifier_cb;
-	mca_event_block_notify_register(MCA_EVENT_TYPE_THERMAL_TEMP,
-					&info->thermal_nb);
-
+	info->fake_scene = SMART_CHARGE_FAKE_SCENE_DEFAULT;
 	INIT_DELAYED_WORK(&info->smart_charge_work, smart_charge_workfunc);
 	INIT_DELAYED_WORK(&info->smart_sense_chg_work,
 			  smart_charge_sense_chg_workfunc);
 	INIT_DELAYED_WORK(&info->smart_soc_limit_work,
 			  smart_charge_soc_limit_workfunc);
-
-	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
-					   STRATEGY_STATUS_TYPE_ONLINE,
-					   &online);
-	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
-					   STRATEGY_STATUS_TYPE_ONLINE,
-					   &wireless_online);
+	platform_set_drvdata(pdev, info);
+	ret = smart_charge_parse_dt(info);
+	if (ret)
+		goto clear_data;
+	ret = smart_charge_init_voter(info);
+	if (ret)
+		goto clear_data;
 	ret = alloc_chrdev_region(&info->dev_num, 0, 1, "smart_charge");
-	if (ret) {
-		mca_log_err("alloc chrdev num failed\n");
-		return ret;
-	}
-
-	cdev_init(&info->pri_dev, &g_smt_chg_file_ops);
-	info->pri_dev.owner = THIS_MODULE;
-	ret = cdev_add(&info->pri_dev, info->dev_num, 1);
-	if (ret) {
-		mca_log_err("cdev add failed\n");
-		goto error1;
-	}
+	if (ret)
+		goto voters;
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 9))
 	info->smart_charge_class = class_create("smart_charge");
 #else
 	info->smart_charge_class = class_create(THIS_MODULE, "smart_charge");
 #endif
-	if (!info->smart_charge_class) {
-		mca_log_err("create smart charge class failed\n");
-		goto error2;
+	if (IS_ERR(info->smart_charge_class)) {
+		ret = PTR_ERR(info->smart_charge_class);
+		goto region;
 	}
+	ret = smart_charge_basp_create(info);
+	if (ret)
+		goto class;
+	ret = smart_charge_sysfs_create_group(info->dev);
+	if (ret)
+		goto basp;
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_SMARTCHG,
+					mca_smart_charge_process_event, NULL,
+				       NULL, info);
+	if (ret)
+		goto sysfs;
+	info->panel_nb.notifier_call = smart_charge_panel_notifier_cb;
+	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_PANEL,
+					      &info->panel_nb);
+	if (ret)
+		goto strategy;
+	info->thermal_nb.notifier_call = smart_charge_thermal_notifier_cb;
+	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_THERMAL_TEMP,
+					      &info->thermal_nb);
+	if (ret)
+		goto panel;
 
-	info->sys_dev = device_create(info->smart_charge_class, NULL,
-				      info->dev_num, NULL, "smart_charge_cdev");
-	if (!info->sys_dev) {
-		mca_log_err("create smart charge device failed\n");
-		goto error3;
-	}
-
+	mutex_lock(&info->basp->lock);
+	info->basp->info = info;
+	mutex_unlock(&info->basp->lock);
+	rcu_assign_pointer(global_smartchg_info, info);
+	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+					 STRATEGY_STATUS_TYPE_ONLINE, &online);
+	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
+					 STRATEGY_STATUS_TYPE_ONLINE,
+					 &wireless_online);
 	if (online || wireless_online) {
 		info->online = 1;
 		schedule_delayed_work(&info->smart_charge_work, 0);
 	}
-
-	info->fake_scene = SMART_CHARGE_FAKE_SCENE_DEFAULT;
-
-	mca_log_info("done\n");
+	mutex_unlock(&smart_charge_probe_lock);
 	return 0;
-
-error3:
+panel:
+	WRITE_ONCE(info->stopping, true);
+	mca_event_block_notify_unregister(MCA_EVENT_TYPE_PANEL, &info->panel_nb);
+strategy:
+	WRITE_ONCE(info->stopping, true);
+	mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_SMARTCHG, info);
+sysfs:
+	WRITE_ONCE(info->stopping, true);
+	smart_charge_sysfs_remove_group(info->dev);
+basp:
+	smart_charge_basp_destroy(info);
+	smart_charge_cancel_work(info);
+class:
 	class_destroy(info->smart_charge_class);
-error2:
-	cdev_del(&info->pri_dev);
-error1:
+region:
 	unregister_chrdev_region(info->dev_num, 1);
-
-	return -1;
+voters:
+	smart_charge_destroy_voters(info);
+clear_data:
+	platform_set_drvdata(pdev, NULL);
+unlock:
+	mutex_unlock(&smart_charge_probe_lock);
+	return ret;
 }
 
 static int smart_charge_remove(struct platform_device *pdev)
 {
 	struct smart_charge_info *info = platform_get_drvdata(pdev);
 
-	unregister_chrdev_region(info->dev_num, 1);
-	cdev_del(&info->pri_dev);
-	device_destroy(info->smart_charge_class, info->dev_num);
-	class_destroy(info->smart_charge_class);
+	mutex_lock(&smart_charge_probe_lock);
+	smart_charge_basp_destroy(info);
+	rcu_assign_pointer(global_smartchg_info, NULL);
+	synchronize_srcu(&smart_charge_api_srcu);
 	smart_charge_sysfs_remove_group(&pdev->dev);
-	mca_event_block_notify_unregister(MCA_EVENT_TYPE_PANEL,
-					  &info->panel_nb);
-
+	mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_SMARTCHG, info);
+	mca_event_block_notify_unregister(MCA_EVENT_TYPE_PANEL, &info->panel_nb);
+	mca_event_block_notify_unregister(MCA_EVENT_TYPE_THERMAL_TEMP,
+					  &info->thermal_nb);
+	smart_charge_cancel_work(info);
+	smart_charge_destroy_voters(info);
+	class_destroy(info->smart_charge_class);
+	unregister_chrdev_region(info->dev_num, 1);
+	platform_set_drvdata(pdev, NULL);
+	mutex_unlock(&smart_charge_probe_lock);
 	return 0;
 }
 

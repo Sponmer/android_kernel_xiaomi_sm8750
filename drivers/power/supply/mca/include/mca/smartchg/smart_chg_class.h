@@ -4,16 +4,13 @@
 #include <linux/types.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
+#include <linux/build_bug.h>
+#include <linux/stddef.h>
 
 /*
- * BASP (battery aging safety/spec) blob layout, parsed by mca_smart_charge.c
- * from mmap'd memory via sizeof()/offsetof().
- *
- * WARNING: the open-source drop ships NO definition for these structs. The
- * layout below is INFERRED from field usage only and is NOT verified against
- * the real binary format. It lets the module build; the BAA/spec-override
- * runtime path is unreliable and should be treated as unsupported until the
- * true layout is obtained.
+ * ARM64 layout checked against stock MCA split BTF and parsing instructions.
+ * Blob spec records contain the prefix before steps followed by inline curves;
+ * the steps pointer is only used locally by the charging strategy callbacks.
  */
 struct smart_batt_spec_curve {
 	int mv;
@@ -44,9 +41,9 @@ struct smart_batt_spec {
 };
 
 struct smart_basp_header {
+	u32 checksum;
 	u32 type;
 	u32 total_len;
-	u32 checksum;
 	u32 jeita_ffc_term_size;
 	u32 jeita_normal_term_size;
 	u32 wired_ffc_size;
@@ -54,6 +51,15 @@ struct smart_basp_header {
 	u32 wls_ffc_size;
 	u32 wls_normal_size;
 };
+
+static_assert(sizeof(struct smart_basp_header) == 36);
+static_assert(offsetof(struct smart_basp_header, checksum) == 0);
+static_assert(offsetof(struct smart_basp_header, type) == 4);
+static_assert(offsetof(struct smart_basp_header, total_len) == 8);
+static_assert(sizeof(struct smart_batt_jeita_term_para) == 20);
+static_assert(sizeof(struct smart_batt_spec_curve) == 12);
+static_assert(offsetof(struct smart_batt_spec, step_size) == 20);
+static_assert(offsetof(struct smart_batt_spec, steps) == 24);
 
 /* Status callbacks may reenter the table reader on the owning task. */
 struct mca_baa_guard {
@@ -125,5 +131,7 @@ void mca_smartchg_set_board_temp(int board_temp);
 int mca_smartchg_get_board_temp(void);
 int mca_smartchg_is_extreme_cold_enabled(void);
 int mca_smartchg_get_limit_soc(void);
+
+int mca_smartchg_set_batt_emerg_soc_limit(int value);
 
 #endif /* _MCA_SMARTCHG_SMART_CHG_CLASS_H_ */
