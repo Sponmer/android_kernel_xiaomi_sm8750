@@ -24,6 +24,7 @@
 #include <linux/ctype.h>
 #include <linux/slab.h>
 #include <linux/module.h>
+#include <asm/unaligned.h>
 #include <linux/kernel.h>
 #include <linux/version.h>
 #include <mca/platform/platform_fg_ic_ops.h>
@@ -59,7 +60,7 @@
 #define FG_CURR_LOW_TH -25000
 #define FG_CURR_HIGH_TH 6000
 #define FG_RM_FCC_LOW_TH 0
-#define FG_RM_FCC_HIGH_TH 7500
+#define FG_RM_FCC_HIGH_TH 9000
 #define FG_RM_FCC_DEFAULT_TH 2500
 
 #define BYTES_TO_U16(bytes) \
@@ -192,7 +193,9 @@ static int __fg_read_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 	/* i2c_transfer may retry by itself or not. We should do it again*/
 	while(retry_cnt <= FG_I2C_RETRY_CNT ) {
 		ret = i2c_transfer(client->adapter, msgs, 2);
-		if (ret < 0) {
+		if (ret != 2) {
+			if (ret >= 0)
+				ret = -EIO;
 			mca_log_err("i2c read block reg 0x%02X faild, ret:%d, cnt:%d\n", reg, ret, retry_cnt);
 
 			/* print block data */
@@ -241,7 +244,9 @@ static int __fg_write_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 	/* i2c_transfer may retry by itself or not. We should do it again*/
 	while(retry_cnt <= FG_I2C_RETRY_CNT ) {
 		ret = i2c_transfer(client->adapter, msgs, 1);
-		if(ret < 0) {
+		if (ret != 1) {
+			if (ret >= 0)
+				ret = -EIO;
 			mca_log_err("i2c write block reg 0x%02X faild, ret:%d, cnt:%d\n", reg, ret, retry_cnt);
 
 			/* print block data */
@@ -468,9 +473,12 @@ static int fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
 {
 	int ret = 0;
 	u8 cksum_calc, cksum;
-	u8 t_buf[40];
+	u8 t_buf[REG_BLOCK_LENGTH + 4];
 	u8 t_len;
 	int i;
+
+	if (len > REG_BLOCK_LENGTH)
+		return -EINVAL;
 
 	t_buf[0] = (u8)cmd;
 	t_buf[1] = (u8)(cmd >> 8);
@@ -483,15 +491,17 @@ static int fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
 	if (ret < 0)
 		goto out;
 
+	if (t_buf[0] != (u8)cmd || t_buf[1] != (u8)(cmd >> 8)) {
+		ret = -EIO;
+		goto out;
+	}
+
 	cksum = t_buf[34];
 	t_len = t_buf[35];
 
-	if (t_len > 42) {
-		mca_log_err("cksum:%d, t_len err:%d.\n", cksum, t_len);
-		t_len = 42;
-	} else if (t_len < 2) {
-		mca_log_err("cksum:%d, t_len err:%d.\n", cksum, t_len);
-		t_len = 2;
+	if (t_len < 4 || t_len > sizeof(t_buf)) {
+		ret = -EIO;
+		goto out;
 	}
 
 	cksum_calc = checksum(t_buf, t_len - 2);
@@ -571,6 +581,8 @@ static int fg_read_i2c_block_data(struct bq_fg_chip *info, u8 reg, unsigned shor
 		};
 
 		ret = i2c_transfer(client->adapter, msgs, 2);
+		if (ret >= 0 && ret != ARRAY_SIZE(msgs))
+			ret = -EIO;
 	}
 	if (ret < 0) {
 		mca_log_err("I2C read failed\n");
@@ -584,7 +596,8 @@ static int fg_read_i2c_block_data(struct bq_fg_chip *info, u8 reg, unsigned shor
 static int fg_get_batt_info(struct bq_fg_chip *fg, void *pdata)
 {
 	int ret;
-	struct fg_batt_info *data = (struct fg_batt_info *)pdata;
+	struct fg_batt_info sample = { 0 };
+	struct fg_batt_info *data = &sample;
 	u8 buf[FG_BATT_INFO_LEN];
 	u8 reg;
 	unsigned short len;
@@ -633,7 +646,9 @@ static int fg_get_batt_info(struct bq_fg_chip *fg, void *pdata)
 	offset = bq27z561_regs[BQ_FG_REG_FCC] - reg;
 	data->fcc = fg_convert_bytes_to_fcc(fg, buf + offset);
 
-	fg_read_max_cell_volt(fg, &data->vcell_max);
+	ret = fg_read_max_cell_volt(fg, &data->vcell_max);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
 
 	mutex_lock(&fg->i2c_rw_lock);
 	reg = bq27z561_regs[BQ_FG_REG_CC];
@@ -664,6 +679,7 @@ static int fg_get_batt_info(struct bq_fg_chip *fg, void *pdata)
 	mca_log_debug("curr: %d, volt: %d, temp: %d, rsoc: %d, rm: %d, fcc: %d, cycle_count: %d, soh: %d\n",
 		data->curr, data->volt, data->temp, data->rsoc,
 		data->rm, data->fcc, data->cycle_count, data->soh);
+	*(struct fg_batt_info *)pdata = sample;
 	return 0;
 }
 
@@ -1087,6 +1103,8 @@ static int fg_convert_bytes_to_fcc(struct bq_fg_chip *fg, u8 *bytes)
 	u16 value = BYTES_TO_U16(bytes);
 	int fcc = value * 1000;
 
+	fg->enable_fcc_default = false;
+
 	if (value > FG_RM_FCC_HIGH_TH) {
 		mca_log_err("fcc out of range: %d\n", value);
 		fcc = fg->batt_fcc;
@@ -1094,8 +1112,10 @@ static int fg_convert_bytes_to_fcc(struct bq_fg_chip *fg, u8 *bytes)
 
 	if (!value && fg->batt_fcc > 0)
 		fcc = fg->batt_fcc;
-	else if (!value && !fg->batt_fcc)
+	else if (!value && !fg->batt_fcc) {
 		fcc = FG_RM_FCC_DEFAULT_TH * 1000;
+		fg->enable_fcc_default = true;
+	}
 
 	if(fg->fg_vendor == MPC7021) {
 		fcc *= 2;
@@ -1150,7 +1170,7 @@ static int fg_read_max_cell_volt(struct bq_fg_chip *bq, int *max_volt)
 		return ret;
 	}
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_QMAX_CYCLECOUNT, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_QMAX_CYCLECOUNT, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -1189,18 +1209,22 @@ static int fg_get_isc_alert_level(struct bq_fg_chip *bq, int *level)
 	int ret;
 	u8 isc_alert_level;
 
-	if (bq->fake_isc)
-		return bq->fake_isc;
+	if (bq->fake_isc) {
+		*level = bq->fake_isc;
+		return 0;
+	}
 
 	if (bq->regs[NVT_FG_REG_ISC] == INVALID_REG_ADDR) {
 		mca_log_info("ISC command not supported!\n");
-		return 0;
+		return -EOPNOTSUPP;
 	}
 
 	ret = fg_read_byte(bq, bq->regs[NVT_FG_REG_ISC], &isc_alert_level);
 
-	if (ret < 0)
+	if (ret < 0) {
 		mca_log_info("could not read ISC, ret=%d\n", ret);
+		return ret;
+	}
 
 	*level = isc_alert_level;
 	return 0;
@@ -1222,7 +1246,7 @@ static int fg_get_soa_alert_level(struct bq_fg_chip *bq, int *level)
 
 	if (bq->regs[NVT_FG_REG_SOA_L] == INVALID_REG_ADDR) {
 		mca_log_info("SOA command not supported!\n");
-		return 0;
+		return -EOPNOTSUPP;
 	}
 
 	ret = fg_read_byte(bq, bq->regs[NVT_FG_REG_SOA_L], &soa_alert_level);
@@ -1776,7 +1800,7 @@ static int fg_get_calibration_ffc_iterm(struct bq_fg_chip *bq, int *iterm)
 	int ret = 0;
 	u8 t_buf[BATTERY_RANDOM_LEN] = {0};
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_1, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_1, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -1805,7 +1829,7 @@ static int fg_get_calibration_charge_energy(struct bq_fg_chip *bq, int *charge_e
 	int ret = 0;
 	u8 t_buf[BATTERY_RANDOM_LEN] = {0};
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_2, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_2, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -1834,7 +1858,7 @@ static int fg_get_real_supplement_energy(struct bq_fg_chip *bq, int *supplement_
 	int ret = 0;
 	u8 t_buf[BATTERY_RANDOM_LEN] = {0};
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_4, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_4, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -2538,12 +2562,12 @@ static int fg_read_charging_voltage(struct bq_fg_chip *bq, int *volt)
 
 static int fg_get_temp_max(struct bq_fg_chip *bq, int *fc)
 {
-	char data_lifetime[32];
-	int ret = 0;
-	int val = 0;
-	int reg_addr = 0, byte_pos = 0;
+	u8 data_lifetime[REG_BLOCK_LENGTH];
+	int ret, val;
+	u16 reg_addr;
+	u8 byte_pos;
 
-	if(bq->fg_vendor == MPC7021) {
+	if (bq->fg_vendor == MPC7021) {
 		reg_addr = FG_MAC_CMD_LIFETIME2;
 		byte_pos = 16;
 	} else {
@@ -2551,21 +2575,20 @@ static int fg_get_temp_max(struct bq_fg_chip *bq, int *fc)
 		byte_pos = 6;
 	}
 
-	memset(data_lifetime, 0, sizeof(data_lifetime));
-	ret = fg_mac_read_block(bq, reg_addr, data_lifetime, sizeof(data_lifetime));
-
-	if (ret < 0)
-		mca_log_info("failed to get FG_MAC_CMD_LIFETIME1\n");
-	val = data_lifetime[byte_pos];
-
-	if (val < 20 || val > 60) {
-		ret = fg_mac_read_block(bq, reg_addr, data_lifetime, sizeof(data_lifetime));
-		if (ret < 0)
-			mca_log_info("failed to get FG_MAC_CMD_LIFETIME\n");
-		val = data_lifetime[byte_pos];
+	ret = fg_mac_read_block(bq, reg_addr, data_lifetime,
+				sizeof(data_lifetime));
+	if (ret < 0 || data_lifetime[byte_pos] < 20 ||
+	    data_lifetime[byte_pos] > 60) {
+		ret = fg_mac_read_block(bq, reg_addr, data_lifetime,
+					sizeof(data_lifetime));
+		if (ret < 0) {
+			mca_log_info("failed to get lifetime temperature\n");
+			return ret;
+		}
 	}
-	mca_log_info("fg get temperature max is: %d\n", val);
 
+	val = data_lifetime[byte_pos];
+	mca_log_info("fg get temperature max is: %d\n", val);
 	*fc = val;
 	return 0;
 }
@@ -2855,7 +2878,7 @@ static int fg_read_tsim(struct bq_fg_chip *bq, u32 *tsim)
 	int ret;
 	u8 t_buf[BLOCK_LENGTH_MAX] = { 0 };
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -2872,7 +2895,7 @@ static int fg_read_tambient(struct bq_fg_chip *bq, u32 *tambient)
 	int ret;
 	u8 t_buf[BLOCK_LENGTH_MAX] = { 0 };
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -2889,7 +2912,7 @@ static int fg_read_tremq(struct bq_fg_chip *bq, u32 *tremq)
 	int ret;
 	u8 t_buf[BLOCK_LENGTH_MAX] = { 0 };
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -2902,7 +2925,7 @@ static int fg_read_tfullchgq(struct bq_fg_chip *bq, u32 *tfullchgq)
 	int ret;
 	u8 t_buf[BLOCK_LENGTH_MAX] = { 0 };
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -3284,7 +3307,7 @@ static int fg_get_temp_min(struct bq_fg_chip *bq, int *value)
 		*value = t_buf[17];
 		break;
 	default:
-		ret = fg_mac_read_block(bq, FG_MAC_CMD_LIFETIME1, t_buf, 36);
+		ret = fg_mac_read_block(bq, FG_MAC_CMD_LIFETIME1, t_buf, REG_BLOCK_LENGTH);
 		if (ret < 0)
 			return ret;
 
@@ -4397,20 +4420,23 @@ _write_reg:
 		mca_log_err("write ui_soh failed\n");
 }
 
+/* Caller holds i2c_rw_lock across the MAC transaction. */
 static int __fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf,
 					u8 len)
 {
 	int ret;
 	u8 cksum_calc, cksum;
-	u8 t_buf[40];
+	u8 t_buf[36];
 	u8 t_len;
 	int i;
+
+	if (len > 32)
+		return -EINVAL;
 
 	t_buf[0] = (u8)cmd;
 	t_buf[1] = (u8)(cmd >> 8);
 
 	ret = fg_write_read_block(bq, bq->regs[BQ_FG_REG_ALT_MAC], t_buf, 2, 36);
-	mutex_unlock(&bq->i2c_rw_lock);
 	if (ret < 0)
 		return ret;
 
@@ -4423,12 +4449,13 @@ static int __fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf,
 		mca_log_debug("mac 0x%04x read: %s\n", cmd, strbuf);
 	}
 
+	if (t_buf[0] != (u8)cmd || t_buf[1] != (u8)(cmd >> 8))
+		return -EIO;
+
 	cksum = t_buf[34];
 	t_len = t_buf[35];
-	if (t_len > 42)
-		t_len = 42;
-	else if (t_len < 2)
-		t_len = 2;
+	if (t_len < 4 || t_len > sizeof(t_buf))
+		return -EIO;
 
 	cksum_calc = checksum(t_buf, t_len - 2);
 	if (cksum_calc != cksum)
@@ -4443,6 +4470,8 @@ static int __fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf,
 static int
 fg_diag_mac_read(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
 {
+	int ret;
+
 	if (atomic_read(&bq->pm_suspend))
 		return -1;
 
@@ -4452,7 +4481,9 @@ fg_diag_mac_read(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
 		usleep_range(40, 50);
 	}
 
-	return __fg_mac_read_block(bq, cmd, buf, len);
+	ret = __fg_mac_read_block(bq, cmd, buf, len);
+	mutex_unlock(&bq->i2c_rw_lock);
+	return ret;
 }
 
 static int fg_toggle_co(struct bq_fg_chip *bq, u8 co_cmd, int expect, u8 *data)
@@ -4840,6 +4871,7 @@ static int nfg1000_update_judge(struct bq_fg_chip *bq)
 
 	mutex_lock(&bq->i2c_rw_lock);
 	ret = __fg_mac_read_block(bq, 0x4a, name, 16);
+	mutex_unlock(&bq->i2c_rw_lock);
 	if (ret < 0) {
 		mca_log_err("judge: read name fail\n");
 		return 1;
@@ -4850,6 +4882,7 @@ static int nfg1000_update_judge(struct bq_fg_chip *bq)
 
 	mutex_lock(&bq->i2c_rw_lock);
 	ret = __fg_mac_read_block(bq, 0x4b, ffn, 6);
+	mutex_unlock(&bq->i2c_rw_lock);
 	if (ret < 0) {
 		mca_log_err("judge: read ffn fail\n");
 		return 1;
@@ -4866,6 +4899,7 @@ static int nfg1000_update_judge(struct bq_fg_chip *bq)
 		ret = __fg_mac_read_block(bq, 0x05, sub, 2);
 	else
 		ret = __fg_mac_read_block(bq, 0x08, sub, 2);
+	mutex_unlock(&bq->i2c_rw_lock);
 	if (ret < 0) {
 		mca_log_err("judge: read sub fail\n");
 		return 1;
@@ -5266,25 +5300,71 @@ static void fg_get_hscd_last_cycle(struct bq_fg_chip *bq)
 		bq->hscd_last_cycle = fg_convert_u8_to_u16(t_buf[18], t_buf[19]);
 }
 
-/*
- * Snapshot the cached abnormal-event counters into the DFX buffer. Order is
- * ABI: ocd, hocd, cuv, hcuv, hscd (count then last-cycle within each pair).
- * The counters are refreshed by their fg_get_* readers (sysfs / periodic path).
- */
 static int fg_get_batt_abnormal_info(void *data, int *info)
 {
-	struct bq_fg_chip *bq = (struct bq_fg_chip *)data;
+	struct bq_fg_chip *bq = data;
+	u8 normal[32], hardware[32];
+	int values[MCA_FG_ABNORMAL_INFO_COUNT];
+	int ret;
 
-	info[0] = bq->ocd_count;
-	info[1] = bq->ocd_last_cycle;
-	info[2] = bq->hocd_count;
-	info[3] = bq->hocd_last_cycle;
-	info[4] = bq->cuv_count;
-	info[5] = bq->cuv_last_cycle;
-	info[6] = bq->hcuv_count;
-	info[7] = bq->hcuv_last_cycle;
-	info[8] = bq->hscd_count;
-	info[9] = bq->hscd_last_cycle;
+	ret = fg_diag_mac_read(bq, FG_MAC_CMD_CUV_OCD, normal, sizeof(normal));
+	if (ret < 0)
+		return ret;
+	ret = fg_diag_mac_read(bq, FG_MAC_CMD_HCUV_HOCD, hardware,
+			       sizeof(hardware));
+	if (ret < 0)
+		return ret;
+
+	values[0] = fg_convert_u8_to_u16(normal[28], normal[29]);
+	values[1] = fg_convert_u8_to_u16(normal[30], normal[31]);
+	values[2] = fg_convert_u8_to_u16(hardware[12], hardware[13]);
+	values[3] = fg_convert_u8_to_u16(hardware[14], hardware[15]);
+	values[4] = fg_convert_u8_to_u16(normal[16], normal[17]);
+	values[5] = fg_convert_u8_to_u16(normal[18], normal[19]);
+	values[6] = fg_convert_u8_to_u16(hardware[0], hardware[1]);
+	values[7] = fg_convert_u8_to_u16(hardware[2], hardware[3]);
+	values[8] = fg_convert_u8_to_u16(hardware[16], hardware[17]);
+	values[9] = fg_convert_u8_to_u16(hardware[18], hardware[19]);
+	values[10] = fg_convert_u8_to_u16(normal[20], normal[21]);
+	values[11] = fg_convert_u8_to_u16(normal[22], normal[23]);
+	values[12] = fg_convert_u8_to_u16(hardware[4], hardware[5]);
+	values[13] = fg_convert_u8_to_u16(hardware[6], hardware[7]);
+	values[14] = fg_convert_u8_to_u16(normal[24], normal[25]);
+	values[15] = fg_convert_u8_to_u16(normal[26], normal[27]);
+	values[16] = fg_convert_u8_to_u16(hardware[8], hardware[9]);
+	values[17] = fg_convert_u8_to_u16(hardware[10], hardware[11]);
+
+	memcpy(info, values, sizeof(values));
+	return 0;
+}
+
+static int fg_get_one_csd_flag(void *data, int *flag)
+{
+	u8 buf[8];
+	int ret = fg_diag_mac_read(data, FG_MAC_CMD_CSD, buf, sizeof(buf));
+
+	if (ret < 0)
+		return ret;
+	*flag = buf[1];
+	return 0;
+}
+
+static int fg_get_one_batt_qmax(void *data, int *qmax)
+{
+	u32 value;
+	int ret = fg_read_qmax(data, &value);
+
+	if (ret < 0)
+		return ret;
+	*qmax = value;
+	return 0;
+}
+
+static int fg_get_one_fcc_default(void *data, bool *enabled)
+{
+	struct bq_fg_chip *bq = data;
+
+	*enabled = bq->enable_fcc_default;
 	return 0;
 }
 
@@ -5506,6 +5586,7 @@ static ssize_t fg_sysfs_show(struct device *dev,
 {
 	struct mca_sysfs_attr_info *attr_info;
 	int val = 0;
+	int ret;
 	unsigned long rvalue;
 	unsigned char data[64] = { 0 };
 	ssize_t count = 0;
@@ -5715,11 +5796,15 @@ static ssize_t fg_sysfs_show(struct device *dev,
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case FG_IC_PROP_MONITOR_ISC:
-		fg_get_isc_alert_level(info, &val);
+		ret = fg_get_isc_alert_level(info, &val);
+		if (ret)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case FG_IC_PROP_MONITOR_SOA:
-		fg_get_soa_alert_level(info, &val);
+		ret = fg_get_soa_alert_level(info, &val);
+		if (ret)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case FG_IC_PROP_CURRENT_DEVIATION:
@@ -6105,7 +6190,177 @@ static int fg_get_one_average_current(void *data, int *val)
 	return 0;
 }
 
+static int fg_get_one_fg_vendor(void *data, int *vendor)
+{
+	struct bq_fg_chip *bq = data;
+
+	if (!bq || !vendor)
+		return -EINVAL;
+	*vendor = bq->fg_vendor;
+	return 0;
+}
+
+static int fg_get_one_batt_sn(void *data, u8 *sn)
+{
+	u8 buf[MCA_FG_BATT_SN_LENGTH] = { 0 };
+	int ret;
+
+	if (!data || !sn)
+		return -EINVAL;
+	ret = fg_diag_mac_read(data, FG_MAC_CMD_BATT_SN, buf, sizeof(buf));
+	if (ret < 0)
+		return ret;
+	memcpy(sn, buf, sizeof(buf));
+	return 0;
+}
+
+static int fg_get_one_iaver(void *data, int *curr)
+{
+	u8 buf[32] = { 0 };
+	int ret;
+
+	if (!data || !curr)
+		return -EINVAL;
+	ret = fg_diag_mac_read(data, 0x00d8, buf, sizeof(buf));
+	if (ret < 0)
+		return ret;
+	*curr = (s16)(buf[2] | (buf[3] << 8));
+	return 0;
+}
+
+static int fg_get_one_vsiloss(void *data, int *loss)
+{
+	u8 buf[32] = { 0 };
+	int ret;
+
+	if (!data || !loss)
+		return -EINVAL;
+	ret = fg_diag_mac_read(data, 0x00f0, buf, sizeof(buf));
+	if (ret < 0)
+		return ret;
+	*loss = buf[0] | (buf[1] << 8);
+	return 0;
+}
+
+static int fg_get_one_fast_mode_times(void *data, int *times)
+{
+	u8 buf[32] = { 0 };
+	int ret;
+
+	if (!data || !times)
+		return -EINVAL;
+	ret = fg_diag_mac_read(data, 0x00e5, buf, sizeof(buf));
+	if (ret < 0)
+		return ret;
+	*times = get_unaligned_le16(buf);
+	return 0;
+}
+
+static int fg_set_one_fast_mode_times(void *data, int times)
+{
+	struct bq_fg_chip *bq = data;
+	u8 buf[2];
+	int ret;
+
+	if (!bq || times < 0 || times > U16_MAX)
+		return -EINVAL;
+	if (atomic_read(&bq->pm_suspend))
+		return -EAGAIN;
+	put_unaligned_le16(times, buf);
+	ret = fg_mac_write_block(bq, 0x00e5, buf, sizeof(buf));
+	return ret < 0 ? ret : 0;
+}
+
+static int fg_get_one_cc_coulomb_integral(void *data, int *integral)
+{
+	struct bq_fg_chip *bq = data;
+	u8 buf[32] = { 0 };
+	u16 cmd;
+	bool g2 = false;
+	int ret;
+
+	if (!bq || !integral)
+		return -EINVAL;
+	if (bq->fg_vendor == MPC7012) {
+		ret = fg_diag_mac_read(bq, 0x0002, buf, sizeof(buf));
+		if (ret < 0)
+			return ret;
+		/* Stock G2 discriminator: big-endian version greater than 1.0.1. */
+		g2 = ((buf[0] << 16) | (buf[1] << 8) | buf[2]) > 0x010001;
+	}
+	cmd = g2 ? 0x3004 : (bq->fg_vendor == BQ27Z561 ? 0x0074 : 0x0071);
+	ret = fg_diag_mac_read(bq, cmd, buf, sizeof(buf));
+	if (ret < 0)
+		return ret;
+	if (bq->fg_vendor == BQ27Z561)
+		*integral = (s16)get_unaligned_le16(buf + 12);
+	else if (g2)
+		*integral = (s16)get_unaligned_le16(buf + 24);
+	else
+		*integral = (s32)get_unaligned_le32(buf + 20);
+	return 0;
+}
+
+static int fg_set_one_dynamic_fv(void *data, int fv)
+{
+	struct bq_fg_chip *bq = data;
+	u8 buf[2] = { 0 };
+	u16 cmd, target;
+	int ret;
+
+	if (bq->fg_vendor != MPC7012)
+		return 0;
+
+	cmd = bq->fast_mode ? 0x3002 : 0x3003;
+	target = fv - (bq->fast_mode ? 10 : 5);
+	buf[0] = target;
+	buf[1] = target >> 8;
+	ret = fg_mac_write_block(bq, cmd, buf, sizeof(buf));
+	if (ret < 0)
+		return ret;
+
+	buf[0] = 0;
+	buf[1] = 0;
+	ret = fg_diag_mac_read(bq, cmd, buf, sizeof(buf));
+	if (ret < 0)
+		mca_log_err("dynamic fv readback failed %d\n", ret);
+	else
+		mca_log_info("dynamic fv fast %d target %u readback %u\n",
+			     bq->fast_mode, target, buf[0] | (buf[1] << 8));
+
+	/* Readback is diagnostic; the original write result controls success. */
+	return 0;
+}
+
+static int fg_read_one_co(void *data, int *co)
+{
+	struct bq_fg_chip *bq = data;
+	struct gpio_desc *desc;
+	u8 flag;
+	int ret;
+
+	if (!bq || !co)
+		return -EINVAL;
+	if (bq->support_co_by_gpio) {
+		desc = gpio_to_desc(bq->co_gpio);
+		if (!desc)
+			return -EINVAL;
+		ret = gpiod_get_raw_value(desc);
+		if (ret < 0)
+			return ret;
+		*co = ret;
+		return 0;
+	}
+
+	ret = fg_diag_mac_read(bq, FG_MCA_CMD_SEAL_STATE, &flag, 1);
+	if (ret < 0)
+		return ret;
+	*co = (flag >> 2) & 1;
+	return 0;
+}
+
 static struct fuelguage_ic_ops g_bq_fg_ops = {
+	.fg_ic_read_one_co = fg_read_one_co,
 	.fg_ic_probe_ok = fg_read_one_probe_ok,
 	.fg_ic_get_batt_info = fg_read_batt_info,
 	.fg_ic_get_rsoc = fg_read_one_rsoc,
@@ -6118,6 +6373,14 @@ static struct fuelguage_ic_ops g_bq_fg_ops = {
 	.fg_ic_get_rm = fg_read_one_rm,
 	.fg_ic_get_fastcharge = fg_get_one_fastcharge_mode,
 	.fg_ic_set_fastcharge = fg_set_one_fastcharge_mode,
+	.fg_ic_set_dynamic_fv = fg_set_one_dynamic_fv,
+	.fg_ic_get_fg_vendor = fg_get_one_fg_vendor,
+	.fg_ic_get_batt_sn = fg_get_one_batt_sn,
+	.fg_ic_get_iaver = fg_get_one_iaver,
+	.fg_ic_get_vsiloss = fg_get_one_vsiloss,
+	.fg_ic_get_fast_mode_times = fg_get_one_fast_mode_times,
+	.fg_ic_set_fast_mode_times = fg_set_one_fast_mode_times,
+	.fg_ic_get_cc_coulomb_integral = fg_get_one_cc_coulomb_integral,
 	.fg_ic_get_chg_vol = fg_read_one_charging_voltage,
 	.fg_ic_get_chip_ok = fg_get_one_chip_ok,
 	.fg_ic_get_cyclecount = fg_read_one_cyclecount,
@@ -6165,6 +6428,9 @@ static struct fuelguage_ic_ops g_bq_fg_ops = {
 	.fg_ic_get_ui_soh = fg_get_ui_soh,
 	.fg_ic_get_calc_rvalue = fg_get_one_calc_rvalue,
 	.fg_ic_get_batt_abnormal_info = fg_get_batt_abnormal_info,
+	.fg_ic_get_csd_flag = fg_get_one_csd_flag,
+	.fg_ic_get_batt_qmax = fg_get_one_batt_qmax,
+	.fg_ic_get_fcc_default = fg_get_one_fcc_default,
 	.fg_ic_get_first_usage_date = fg_get_one_first_usage_date,
 	.fg_ic_get_manufacturing_date = fg_get_one_manufacturing_date,
 	.fg_ic_set_first_usage_date = fg_set_one_first_usage_date,
@@ -6186,7 +6452,8 @@ static int bq27z561_dump_log_head(void *data, char *buf, int size)
 static int bq27z561_dump_log_context(void *data, char *buf, int size)
 {
 	struct bq_fg_chip *bq = (struct bq_fg_chip *)data;
-	int rsoc, soh, volt, curr, rm, fcc, qmax, temp, soa;
+	int rsoc, soh, volt, curr, rm, fcc, qmax, temp;
+	int soa = -1;
 
 	if (!data)
 		return 0;
@@ -6304,8 +6571,7 @@ static int bq_fg_probe(struct i2c_client *client, const struct i2c_device_id *id
 			goto out;
 		else
 			return ret;
-	} else if (ret)
-		mca_log_err("fg cksum_calc failed\n");
+	}
 
 	device_init_wakeup(bq->dev, 1);
 	fg_set_term_config(bq);
