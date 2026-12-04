@@ -1,0 +1,12 @@
+obj-y += boottime/
+obj-y += bootmonitor/
+obj-y += mi_stack/
+obj-y += mi_ubt/
+obj-y += printk_enhance/
+obj-y += mi_trace/
+obj-y += swinfo/
+obj-y += dump_display/
+obj-y += dio_dma_mapper/
+obj-y += lz4asm/
+obj-$(CONFIG_KEYBOARD_XIAOMI_NANOSIC) += keyboard_driver/
+obj-$(CONFIG_XIAOMI_MI_HALL) += mi_hall/

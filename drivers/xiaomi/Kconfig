@@ -1,0 +1,114 @@
+source "drivers/xiaomi/boottime/Kconfig"
+source "drivers/xiaomi/bootmonitor/Kconfig"
+source "drivers/xiaomi/mi_stack/Kconfig"
+source "drivers/xiaomi/mi_ubt/Kconfig"
+source "drivers/xiaomi/printk_enhance/Kconfig"
+source "drivers/xiaomi/mi_trace/Kconfig"
+source "drivers/xiaomi/swinfo/Kconfig"
+source "drivers/xiaomi/dump_display/Kconfig"
+source "drivers/xiaomi/dio_dma_mapper/Kconfig"
+source "drivers/xiaomi/lz4asm/Kconfig"
+
+menu "Xiaomi external device modules"
+
+config TARGET_PRODUCT_ANNIBALE
+	bool "Xiaomi Annibale board configuration"
+	depends on ARCH_SUN
+	help
+	  Select the Annibale board paths in external audio and device-tree builds.
+
+config TARGET_PRODUCT_BIXI
+	bool "Xiaomi Bixi board configuration"
+	depends on ARCH_SUN
+	help
+	  Select the Bixi board paths in external audio and device-tree builds.
+
+config TARGET_PRODUCT_DADA
+	bool "Xiaomi Dada board configuration"
+	depends on ARCH_SUN
+	help
+	  Select the Dada board paths in external audio and device-tree builds.
+
+config TARGET_PRODUCT_HAOTIAN
+	bool "Xiaomi Haotian board configuration"
+	depends on ARCH_SUN
+	help
+	  Select the Haotian board paths in external audio and device-tree builds.
+
+config TARGET_PRODUCT_MIRO
+	bool "Xiaomi Miro board configuration"
+	depends on ARCH_SUN
+	help
+	  Select the Miro board paths in external audio and device-tree builds.
+
+config TARGET_PRODUCT_PIANO
+	bool "Xiaomi Piano board configuration"
+	depends on ARCH_SUN
+	help
+	  Select the Piano board paths in external audio and device-tree builds.
+
+config TARGET_PRODUCT_WARSAW
+	bool "Xiaomi Warsaw board configuration"
+	depends on ARCH_SUN
+	help
+	  Select the Warsaw board paths in external audio and device-tree builds.
+
+config TARGET_PRODUCT_XUANYUAN
+	bool "Xiaomi Xuanyuan board configuration"
+	depends on ARCH_SUN
+	help
+	  Select the Xuanyuan board paths in external audio and device-tree builds.
+
+config XIAOMI_TOUCH_EXTERNAL
+	bool "External Xiaomi touch framework"
+	depends on MODULES && INPUT_TOUCHSCREEN && QCOM_PANEL_EVENT_NOTIFIER
+	depends on !TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	depends on !TOUCHSCREEN_SYNA_TCM2 && !TOUCHSCREEN_GOODIX_BRL_9916K
+
+config XIAOMI_TOUCH_SYNA_TCM2
+	tristate "External Synaptics TCM2 touchscreen"
+	depends on XIAOMI_TOUCH_EXTERNAL && SPI && m
+
+config XIAOMI_TOUCH_GOODIX_9916K
+	tristate "External Goodix 9916K touchscreen"
+	depends on XIAOMI_TOUCH_EXTERNAL && SPI && I2C && m
+
+config QCOM_EXTERNAL_DISPLAY
+	tristate "External Qualcomm display driver"
+	depends on ARCH_SUN && DRM && m
+	help
+	  Build display-drivers instead of the in-tree DRM_MSM driver.
+
+config QCOM_MSM_VIDEO
+	tristate "External Qualcomm msm_video driver"
+	depends on ARCH_SUN && m
+
+config QCOM_VIDEO
+	tristate "Alternative external Qualcomm video driver"
+	depends on ARCH_SUN && m
+
+config NFC_STM_I2C
+	tristate "External ST21NFC I2C driver"
+	depends on I2C && m
+
+config NFC_STM_SECURE_PERIPHERAL
+	bool "ST21NFC secure peripheral support"
+	depends on NFC_STM_I2C != n
+
+config NFC_SE_STM_GPIO
+	tristate "External ST54 eSE GPIO driver"
+	depends on GPIOLIB && m
+
+config IPA_KERNEL_TESTS_MODULE
+	tristate "External IPA test modules"
+	depends on ARCH_SUN && m
+
+config KEYBOARD_XIAOMI_NANOSIC
+	tristate "Xiaomi Nanosic 803 magnetic keyboard driver"
+	depends on I2C
+
+config XIAOMI_MI_HALL
+	tristate "Xiaomi Hall sensor driver (requires SM8750 adaptation)"
+	default n
+
+endmenu
