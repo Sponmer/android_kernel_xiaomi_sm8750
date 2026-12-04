@@ -116,6 +116,7 @@ static int userspace_device_probe(struct platform_device *pdev)
 			dev_err(dev, "Error registering cdev:%s err:%ld\n",
 					cdev_instances[idx].cdev_name,
 					PTR_ERR(cdev_instances[idx].cdev));
+			ret = PTR_ERR(cdev_instances[idx].cdev);
 			cdev_instances[idx].cdev = NULL;
 			goto probe_error;
 		}
@@ -124,12 +125,10 @@ static int userspace_device_probe(struct platform_device *pdev)
 				cdev_instances[idx].max_level);
 		idx++;
 	}
-	of_node_put(np);
 
 	return 0;
 probe_error:
 	of_node_put(subsys_np);
-	of_node_put(np);
 	return ret;
 }
 

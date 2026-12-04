@@ -17,12 +17,56 @@
 #include <linux/of_platform.h>
 #include <linux/delay.h>
 #include <linux/time64.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
+#include <linux/sched/walt.h>
 
 #include <trace/hooks/sched.h>
 #include <trace/hooks/cpufreq.h>
 #include <trace/events/power.h>
 #include "walt.h"
 #include "trace.h"
+
+#ifdef CONFIG_MI_CAM_WALT
+static micam_cpu_cycles_calibration_f __rcu micam_cpu_cycles_calibration_hook;
+static DEFINE_MUTEX(micam_hook_lock);
+
+void register_micam_cpu_cycles_calibration_hook(micam_cpu_cycles_calibration_f f)
+{
+	if (!f)
+		return;
+
+	mutex_lock(&micam_hook_lock);
+	/* A module must unregister before freeing its callback code. */
+	if (rcu_access_pointer(micam_cpu_cycles_calibration_hook))
+		WARN_ON_ONCE(1);
+	else
+		rcu_assign_pointer(micam_cpu_cycles_calibration_hook, f);
+	mutex_unlock(&micam_hook_lock);
+}
+EXPORT_SYMBOL_GPL(register_micam_cpu_cycles_calibration_hook);
+
+void unregister_micam_cpu_cycles_calibration_hook(void)
+{
+	mutex_lock(&micam_hook_lock);
+	RCU_INIT_POINTER(micam_cpu_cycles_calibration_hook, NULL);
+	synchronize_rcu();
+	mutex_unlock(&micam_hook_lock);
+}
+EXPORT_SYMBOL_GPL(unregister_micam_cpu_cycles_calibration_hook);
+
+static u64 micam_calibrate_cycles(u64 wallclock, int cpu, u64 cycles_delta)
+{
+	micam_cpu_cycles_calibration_f hook;
+
+	rcu_read_lock();
+	hook = rcu_dereference(micam_cpu_cycles_calibration_hook);
+	if (hook)
+		cycles_delta = hook(wallclock, cpu, cycles_delta);
+	rcu_read_unlock();
+	return cycles_delta;
+}
+#endif
 
 const char *task_event_names[] = {
 	"PUT_PREV_TASK",
@@ -2510,6 +2554,9 @@ update_task_rq_cpu_cycles(struct task_struct *p, struct rq *rq, int event,
 				wts->cpu_cycles);
 		else
 			cycles_delta = cur_cycles - wts->cpu_cycles;
+#ifdef CONFIG_MI_CAM_WALT
+		cycles_delta = micam_calibrate_cycles(wallclock, cpu, cycles_delta);
+#endif
 		cycles_delta = cycles_delta * NSEC_PER_MSEC;
 
 		if (event == IRQ_UPDATE && walt_is_idle_task(p))

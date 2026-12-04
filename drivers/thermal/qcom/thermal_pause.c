@@ -327,6 +327,9 @@ static void thermal_pause_register_cdev(struct work_struct *work)
 	int ret = 0;
 	cpumask_t cpus_online;
 
+	if (thermal_pause_cdev->cdev)
+		return;
+
 	cpumask_and(&cpus_online,
 			&thermal_pause_cdev->cpu_mask,
 			cpu_online_mask);
@@ -350,6 +353,35 @@ static void thermal_pause_register_cdev(struct work_struct *work)
 			thermal_pause_cdev->cdev_name);
 }
 
+static int thermal_pause_cleanup(void)
+{
+	struct thermal_pause_cdev *cdev, *next;
+	int ret = 0;
+
+	if (cpu_hp_online) {
+		cpuhp_remove_state_nocalls(cpu_hp_online);
+		cpu_hp_online = 0;
+	}
+	list_for_each_entry(cdev, &thermal_pause_cdev_list, node) {
+		cancel_work_sync(&cdev->reg_work);
+		if (cdev->cdev)
+			thermal_cooling_device_unregister(cdev->cdev);
+	}
+	/* Work inspects the entire list, so drain every item before deleting any. */
+	list_for_each_entry(cdev, &thermal_pause_cdev_list, node)
+		cancel_work_sync(&cdev->pause_update_work);
+
+	list_for_each_entry_safe(cdev, next, &thermal_pause_cdev_list, node) {
+		cdev->thermal_pause_req = THERMAL_NO_CPU_PAUSE;
+		thermal_pause_update_work(&cdev->pause_update_work);
+		if (cdev->thermal_pause_level)
+			ret = -EBUSY;
+		of_node_put(cdev->np);
+		list_del(&cdev->node);
+	}
+	return ret;
+}
+
 static int thermal_pause_probe(struct platform_device *pdev)
 {
 	int ret = 0, cpu = 0;
@@ -362,7 +394,6 @@ static int thermal_pause_probe(struct platform_device *pdev)
 	unsigned long mask = 0;
 	const char *alias;
 
-	INIT_LIST_HEAD(&thermal_pause_cdev_list);
 	cpumask_clear(&cpus_in_max_cooling_level);
 
 	for_each_available_child_of_node(np, subsys_np) {
@@ -391,7 +422,8 @@ static int thermal_pause_probe(struct platform_device *pdev)
 
 		if (!thermal_pause_cdev) {
 			of_node_put(subsys_np);
-			return -ENOMEM;
+			ret = -ENOMEM;
+			goto err_cleanup;
 		}
 		ret = of_property_read_string(subsys_np,
 				"qcom,cdev-alias", &alias);
@@ -404,7 +436,7 @@ static int thermal_pause_probe(struct platform_device *pdev)
 
 		thermal_pause_cdev->thermal_pause_level = false;
 		thermal_pause_cdev->cdev = NULL;
-		thermal_pause_cdev->np = subsys_np;
+		thermal_pause_cdev->np = of_node_get(subsys_np);
 		cpumask_copy(&thermal_pause_cdev->cpu_mask, &cpu_mask);
 
 		INIT_WORK(&thermal_pause_cdev->reg_work, thermal_pause_register_cdev);
@@ -415,44 +447,19 @@ static int thermal_pause_probe(struct platform_device *pdev)
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "thermal-pause/cdev:online",
 				thermal_pause_hp_online, NULL);
 	if (ret < 0)
-		return ret;
+		goto err_cleanup;
 	cpu_hp_online = ret;
 
 	return 0;
+
+err_cleanup:
+	thermal_pause_cleanup();
+	return ret;
 }
 
 static int thermal_pause_remove(struct platform_device *pdev)
 {
-	struct thermal_pause_cdev *thermal_pause_cdev = NULL, *next = NULL;
-	int ret = 0;
-
-	if (cpu_hp_online) {
-		cpuhp_remove_state_nocalls(cpu_hp_online);
-		cpu_hp_online = 0;
-	}
-
-	mutex_lock(&cpus_pause_lock);
-	list_for_each_entry_safe(thermal_pause_cdev, next,
-			&thermal_pause_cdev_list, node) {
-
-		/* for each asserted cooling device, resume the CPUs */
-		if (thermal_pause_cdev->thermal_pause_level) {
-			thermal_pause_cdev->thermal_pause_req = THERMAL_NO_CPU_PAUSE;
-			queue_work(system_highpri_wq, &thermal_pause_cdev->pause_update_work);
-		}
-
-		if (thermal_pause_cdev->cdev)
-			thermal_cooling_device_unregister(
-					thermal_pause_cdev->cdev);
-		list_del(&thermal_pause_cdev->node);
-	}
-
-	mutex_unlock(&cpus_pause_lock);
-
-	/* if the resume failed, thermal still controls the CPUs.
-	 * ensure that the error is passed to the caller.
-	 */
-	return ret;
+	return thermal_pause_cleanup();
 }
 
 static const struct of_device_id thermal_pause_match[] = {

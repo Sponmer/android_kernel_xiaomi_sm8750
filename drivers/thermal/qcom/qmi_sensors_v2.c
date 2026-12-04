@@ -45,6 +45,8 @@ struct qmi_ts_instance {
 	uint32_t			inst_id;
 	struct list_head		ts_sensor_list;
 	struct work_struct		svc_arrive_work;
+	bool				stopping;
+	bool				handle_initialized;
 };
 
 static struct qmi_ts_instance *ts_instances;
@@ -149,6 +151,11 @@ static int qmi_ts_send_request(struct qmi_ts_instance *ts, int msg_id,
 	struct qmi_txn txn;
 
 	mutex_lock(&ts->mutex);
+	if (ts->stopping) {
+		ret = -ENODEV;
+		goto qmi_ts_send_exit;
+	}
+
 	ret = qmi_txn_init(&ts->handle, &txn, resp_ei, resp);
 	if (ret < 0) {
 		pr_err("qmi txn init failed for msg id:0x%x ret:%d\n",
@@ -454,10 +461,14 @@ static int thermal_qmi_new_server(struct qmi_handle *qmi,
 	struct sockaddr_qrtr sq = {AF_QIPCRTR, service->node, service->port};
 
 	mutex_lock(&ts->mutex);
+	if (ts->stopping) {
+		mutex_unlock(&ts->mutex);
+		return 0;
+	}
 	pr_debug("new QMI server is up, connecting..\n");
 	kernel_connect(qmi->sock, (struct sockaddr *)&sq, sizeof(sq), 0);
-	mutex_unlock(&ts->mutex);
 	queue_work(system_highpri_wq, &ts->svc_arrive_work);
+	mutex_unlock(&ts->mutex);
 
 	return 0;
 }
@@ -471,23 +482,27 @@ static struct qmi_ops thermal_qmi_event_ops = {
 static void qmi_ts_cleanup(void)
 {
 	struct qmi_ts_instance *ts;
-	struct qmi_sensor *qmi_sens, *c_next;
-	int idx = 0;
+	struct qmi_sensor *sens, *next;
+	int idx;
 
-	for (; idx < ts_inst_cnt; idx++) {
+	for (idx = 0; idx < ts_inst_cnt; idx++) {
 		ts = &ts_instances[idx];
 		mutex_lock(&ts->mutex);
-		list_for_each_entry_safe(qmi_sens, c_next,
-			&ts->ts_sensor_list, ts_node) {
-			qmi_sens->connection_active = false;
-
-			list_del(&qmi_sens->ts_node);
-		}
-		qmi_handle_release(&ts->handle);
-
+		ts->stopping = true;
 		mutex_unlock(&ts->mutex);
+		cancel_work_sync(&ts->svc_arrive_work);
+		if (ts->handle_initialized)
+			qmi_handle_release(&ts->handle);
+
+		list_for_each_entry_safe(sens, next, &ts->ts_sensor_list, ts_node) {
+			cancel_work_sync(&sens->therm_notify_work);
+			if (sens->tz_dev)
+				devm_thermal_of_zone_unregister(ts->dev, sens->tz_dev);
+			list_del(&sens->ts_node);
+		}
 	}
 	ts_inst_cnt = 0;
+	ts_instances = NULL;
 }
 
 static int of_get_qmi_ts_platform_data(struct device *dev)
@@ -510,8 +525,10 @@ static int of_get_qmi_ts_platform_data(struct device *dev)
 		return -ENOMEM;
 
 	for_each_available_child_of_node(np, subsys_np) {
-		if (idx >= subsys_cnt)
+		if (idx >= subsys_cnt) {
+			of_node_put(subsys_np);
 			break;
+		}
 
 		ret = of_property_read_u32(subsys_np, "qcom,instance-id",
 					&ts[idx].inst_id);
@@ -545,9 +562,11 @@ static int of_get_qmi_ts_platform_data(struct device *dev)
 				goto data_fetch_err;
 			}
 
-			of_property_read_string_index(subsys_np,
-					"qcom,qmi-sensor-names", sens_idx,
-					&qmi_name);
+			ret = of_property_read_string_index(subsys_np,
+							    "qcom,qmi-sensor-names", sens_idx,
+							    &qmi_name);
+			if (ret)
+				goto data_fetch_err;
 			strscpy(qmi_sens->qmi_name, qmi_name,
 						QMI_CLIENT_NAME_LENGTH);
 			/* Check for supported qmi sensors */
@@ -612,10 +631,10 @@ static int qmi_sens_device_probe(struct platform_device *pdev)
 		if (ret < 0) {
 			dev_err(dev, "QMI[0x%x] handle init failed. err:%d\n",
 					ts->inst_id, ret);
-			ts_inst_cnt = idx;
 			ret = -EPROBE_DEFER;
 			goto probe_err;
 		}
+		ts->handle_initialized = true;
 		ret = qmi_add_lookup(&ts->handle, TS_SERVICE_ID_V02,
 				TS_SERVICE_VERS_V02, ts->inst_id);
 		if (ret < 0) {
@@ -626,7 +645,9 @@ static int qmi_sens_device_probe(struct platform_device *pdev)
 		}
 	}
 	atomic_set(&in_suspend, 0);
-	register_pm_notifier(&qmi_sensor_pm_nb);
+	ret = register_pm_notifier(&qmi_sensor_pm_nb);
+	if (ret)
+		goto probe_err;
 	return 0;
 
 probe_err:
@@ -636,8 +657,8 @@ probe_err:
 
 static int qmi_sens_device_remove(struct platform_device *pdev)
 {
-	qmi_ts_cleanup();
 	unregister_pm_notifier(&qmi_sensor_pm_nb);
+	qmi_ts_cleanup();
 
 	return 0;
 }

@@ -44,6 +44,8 @@ enum gh_msgq_label {
 #if IS_ENABLED(CONFIG_GH_MSGQ)
 void *gh_msgq_register(int label);
 int gh_msgq_unregister(void *msgq_client_desc);
+/* Cancel is permanent; drain all IO users before unregistering. */
+int gh_msgq_cancel(void *msgq_client_desc);
 int gh_msgq_send(void *msgq_client_desc,
 			void *buff, size_t size, unsigned long flags);
 int gh_msgq_recv(void *msgq_client_desc,
@@ -64,6 +66,11 @@ static inline void *gh_msgq_register(int label)
 }
 
 static inline int gh_msgq_unregister(void *msgq_client_desc)
+{
+	return -EINVAL;
+}
+
+static inline int gh_msgq_cancel(void *msgq_client_desc)
 {
 	return -EINVAL;
 }

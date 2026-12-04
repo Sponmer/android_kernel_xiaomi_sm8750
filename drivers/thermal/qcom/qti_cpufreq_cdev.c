@@ -102,7 +102,10 @@ static void cpufreq_cdev_register(struct work_struct *work)
 	struct cpufreq_cdev_device *cdev_data = container_of(work,
 			struct cpufreq_cdev_device, register_work.work);
 	struct cpufreq_policy *policy = NULL;
-	int freq_count = 0, i;
+	int freq_count = 0, i, ret;
+
+	if (cdev_data->cdev)
+		return;
 
 	policy = cpufreq_cpu_get(cdev_data->cpu);
 	if (!policy) {
@@ -141,9 +144,11 @@ static void cpufreq_cdev_register(struct work_struct *work)
 	cdev_data->policy = policy;
 	cdev_data->max_state = freq_count;
 	cdev_data->cur_state = 0;
-	freq_qos_add_request(&policy->constraints,
-			   &cdev_data->qos_max_freq_req, FREQ_QOS_MAX,
-			   state_to_cpufreq(cdev_data, 0));
+	ret = freq_qos_add_request(&policy->constraints,
+				   &cdev_data->qos_max_freq_req, FREQ_QOS_MAX,
+				   state_to_cpufreq(cdev_data, 0));
+	if (ret < 0)
+		goto error_exit;
 	cdev_data->cdev = thermal_cooling_device_register(cdev_data->cdev_name,
 						cdev_data, &cpufreq_cdev_ops);
 	if (IS_ERR(cdev_data->cdev)) {
@@ -161,6 +166,8 @@ error_exit:
 	if (cdev_data->cdev)
 		cdev_data->cdev = NULL;
 	kfree(cdev_data->freq_table);
+	cdev_data->freq_table = NULL;
+	cdev_data->policy = NULL;
 }
 
 static int cpufreq_cdev_hp_online(unsigned int online_cpu)
@@ -176,6 +183,28 @@ static int cpufreq_cdev_hp_online(unsigned int online_cpu)
 	}
 	mutex_unlock(&qti_cpufreq_cdev_lock);
 	return 0;
+}
+
+static void cpufreq_cdev_cleanup(void)
+{
+	struct cpufreq_cdev_device *cdev_data, *next;
+
+	/* The hotplug callback takes qti_cpufreq_cdev_lock. */
+	if (cpu_hp_online) {
+		cpuhp_remove_state_nocalls(cpu_hp_online);
+		cpu_hp_online = 0;
+	}
+	list_for_each_entry_safe(cdev_data, next, &qti_cpufreq_cdev_list, node) {
+		cancel_delayed_work_sync(&cdev_data->register_work);
+		if (cdev_data->cdev)
+			thermal_cooling_device_unregister(cdev_data->cdev);
+		if (freq_qos_request_active(&cdev_data->qos_max_freq_req))
+			freq_qos_remove_request(&cdev_data->qos_max_freq_req);
+		if (cdev_data->policy)
+			cpufreq_cpu_put(cdev_data->policy);
+		kfree(cdev_data->freq_table);
+		list_del(&cdev_data->node);
+	}
 }
 
 static int cpufreq_cdev_probe(struct platform_device *pdev)
@@ -202,15 +231,19 @@ static int cpufreq_cdev_probe(struct platform_device *pdev)
 					break;
 				}
 			}
-			if (cpu_count)
+			if (cpu_count) {
+				of_node_put(it.node);
 				break;
+			}
 		}
 		if (!cpu_count)
 			continue;
 		cdev_data = devm_kzalloc(dev, sizeof(*cdev_data), GFP_KERNEL);
 		if (!cdev_data) {
 			mutex_unlock(&qti_cpufreq_cdev_lock);
-			return -ENOMEM;
+			of_node_put(subsys_np);
+			ret = -ENOMEM;
+			goto err_cleanup;
 		}
 		cdev_data->cpu = cpu;
 		cdev_data->retry_cnt = MAX_RETRY_CNT;
@@ -224,32 +257,19 @@ static int cpufreq_cdev_probe(struct platform_device *pdev)
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "thermal-cpu/cdev:online",
 				cpufreq_cdev_hp_online, NULL);
 	if (ret < 0)
-		return ret;
+		goto err_cleanup;
 	cpu_hp_online = ret;
 
 	return 0;
+
+err_cleanup:
+	cpufreq_cdev_cleanup();
+	return ret;
 }
 
 static int cpufreq_cdev_remove(struct platform_device *pdev)
 {
-	struct cpufreq_cdev_device *cdev_data;
-
-	mutex_lock(&qti_cpufreq_cdev_lock);
-	if (cpu_hp_online) {
-		cpuhp_remove_state_nocalls(cpu_hp_online);
-		cpu_hp_online = 0;
-	}
-	list_for_each_entry(cdev_data, &qti_cpufreq_cdev_list, node) {
-		if (!cdev_data->cdev)
-			continue;
-		thermal_cooling_device_unregister(cdev_data->cdev);
-		if (freq_qos_request_active(&cdev_data->qos_max_freq_req))
-			freq_qos_remove_request(&cdev_data->qos_max_freq_req);
-		cdev_data->cdev = NULL;
-		cpufreq_cpu_put(cdev_data->policy);
-		kfree(cdev_data->freq_table);
-	}
-	mutex_unlock(&qti_cpufreq_cdev_lock);
+	cpufreq_cdev_cleanup();
 	return 0;
 }
 

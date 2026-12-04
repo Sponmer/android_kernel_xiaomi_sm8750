@@ -34,8 +34,6 @@ struct devfreq_cdev_device {
 	struct thermal_cooling_device *cdev;
 };
 
-static struct devfreq_cdev_device *devfreq_cdev;
-
 static int devfreq_cdev_set_state(struct thermal_cooling_device *cdev,
 					unsigned long state)
 {
@@ -109,6 +107,8 @@ static void devfreq_cdev_work(struct work_struct *work)
 	cdev_data->dev = df->dev.parent;
 	cdev_data->devfreq = df;
 	freq_ct = dev_pm_opp_get_opp_count(cdev_data->dev);
+	if (freq_ct <= 0)
+		return;
 	freq_table = kcalloc(freq_ct, sizeof(*freq_table), GFP_KERNEL);
 	if (!freq_table) {
 		ret = -ENOMEM;
@@ -120,7 +120,7 @@ static void devfreq_cdev_work(struct work_struct *work)
 		opp = dev_pm_opp_find_freq_floor(cdev_data->dev, &freq);
 		if (IS_ERR(opp)) {
 			ret = PTR_ERR(opp);
-			goto qos_exit;
+			goto free_table;
 		}
 		dev_pm_opp_put(opp);
 
@@ -134,7 +134,7 @@ static void devfreq_cdev_work(struct work_struct *work)
 					DEV_PM_QOS_MAX_FREQUENCY,
 					PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
 	if (ret < 0)
-		goto qos_exit;
+		goto free_table;
 	cdev_data->cdev = thermal_cooling_device_register(DEVFREQ_CDEV_NAME,
 						cdev_data, &devfreq_cdev_ops);
 	if (IS_ERR(cdev_data->cdev)) {
@@ -147,13 +147,16 @@ static void devfreq_cdev_work(struct work_struct *work)
 	return;
 
 qos_exit:
-	kfree(cdev_data->freq_table);
 	dev_pm_qos_remove_request(&cdev_data->qos_max_freq_req);
+free_table:
+	kfree(freq_table);
+	cdev_data->freq_table = NULL;
 }
 
 static int devfreq_cdev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct devfreq_cdev_device *devfreq_cdev;
 
 	devfreq_cdev = devm_kzalloc(dev, sizeof(*devfreq_cdev), GFP_KERNEL);
 	if (!devfreq_cdev)
@@ -161,6 +164,9 @@ static int devfreq_cdev_probe(struct platform_device *pdev)
 
 	devfreq_cdev->np = of_parse_phandle(pdev->dev.of_node,
 				"qcom,devfreq", 0);
+	if (!devfreq_cdev->np)
+		return -EINVAL;
+	platform_set_drvdata(pdev, devfreq_cdev);
 	devfreq_cdev->retry_cnt = MAX_RETRY_CNT;
 
 	INIT_DEFERRABLE_WORK(&devfreq_cdev->register_work, devfreq_cdev_work);
@@ -171,12 +177,17 @@ static int devfreq_cdev_probe(struct platform_device *pdev)
 
 static int devfreq_cdev_remove(struct platform_device *pdev)
 {
+	struct devfreq_cdev_device *devfreq_cdev = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&devfreq_cdev->register_work);
 	if (devfreq_cdev->cdev) {
 		thermal_cooling_device_unregister(devfreq_cdev->cdev);
 		dev_pm_qos_remove_request(&devfreq_cdev->qos_max_freq_req);
 		kfree(devfreq_cdev->freq_table);
 		devfreq_cdev->cdev = NULL;
 	}
+
+	of_node_put(devfreq_cdev->np);
 
 	return 0;
 }

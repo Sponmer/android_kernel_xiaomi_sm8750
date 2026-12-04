@@ -11,6 +11,16 @@
 #include <linux/spinlock_types.h>
 #include <linux/cpumask.h>
 
+#ifdef CONFIG_MI_CAM_WALT
+typedef u64 (*micam_cpu_cycles_calibration_f)(u64 wallclock, int cpu,
+					   u64 cycles_delta);
+/* Callbacks run under runqueue locks and must not sleep. Registration and
+ * unregister are process-context operations and must not run in a callback.
+ */
+void register_micam_cpu_cycles_calibration_hook(micam_cpu_cycles_calibration_f f);
+void unregister_micam_cpu_cycles_calibration_hook(void);
+#endif
+
 enum pause_client {
 	PAUSE_CORE_CTL	= 0x01,
 	PAUSE_THERMAL	= 0x02,

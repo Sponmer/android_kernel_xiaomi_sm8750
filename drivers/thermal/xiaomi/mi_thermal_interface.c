@@ -19,7 +19,7 @@
 #include <linux/kernfs.h>
 #include <linux/workqueue.h>
 #include <linux/power_supply.h>
-#if IS_ENABLED(CONFIG_XM_POWER_SUPPLY)
+#if IS_REACHABLE(CONFIG_XM_POWER_SUPPLY)
 #include <mca/common/mca_event.h>
 #include <mca/smartchg/smart_chg_class.h>
 #endif
@@ -27,24 +27,20 @@
 
 #include "../thermal_core.h"
 
-#if defined(CONFIG_DRM_PANEL)
+#if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 static struct drm_panel *prim_panel;
 #endif
 
-#define BOOST_BUFFER_SIZE 128
-#define BOARD__BUFFER_SIZE 128
 struct mi_thermal_device {
 	struct device *dev;
 #ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
 	struct delayed_work work;
 #endif
-	const struct class *class;
 	struct attribute_group attrs;
 };
 
 struct mi_powersave_device {
 	struct device *dev;
-	const struct class *class;
 	struct attribute_group attrs;
 };
 
@@ -53,13 +49,12 @@ struct freq_table {
 };
 
 struct cpufreq_device {
-	int id;
 	unsigned int cpufreq_state;
 	unsigned int max_level;
 	struct freq_table *freq_table; /* In descending order */
 	struct cpufreq_policy *policy;
 	struct list_head node;
-	struct freq_qos_request *qos_req;
+	struct freq_qos_request qos_req;
 };
 
 #ifdef CONFIG_MI_THERMAL_ATC_ENABLE
@@ -78,7 +73,8 @@ static struct mi_thermal_device mi_thermal_dev;
 static struct mi_powersave_device mi_powersave_dev;
 
 static int screen_state = 0;
-static int screen_light = 0;
+#if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
+static int screen_light;
 #if IS_ENABLED(CONFIG_HAVE_MULTI_SCREEN)
 static void *cookie_sec = NULL;
 static struct drm_panel *sec_panel;
@@ -86,6 +82,8 @@ static int retry_count_sec = 10;
 #endif
 static int screen_last_status = 0;
 static void *cookie = NULL;
+
+#endif
 
 static atomic_t temp_state = ATOMIC_INIT(0);
 static atomic_t switch_mode = ATOMIC_INIT(-1);
@@ -111,55 +109,56 @@ static atomic_t voice_limit = ATOMIC_INIT(0);
 static atomic_t powersave_mode = ATOMIC_INIT(-1);
 static atomic_t power_level = ATOMIC_INIT(-1);
 static char boost_buf[128];
-const char *board_sensor;
+static const char *board_sensor = "invalid";
 static char board_sensor_temp[128];
-const char *ambient_sensor;
 static char ambient_sensor_temp[128];
 static char board_sensor_second_temp[128];
 static char board_sensor_other_temp[128];
 
 static LIST_HEAD(cpufreq_dev_list);
 static DEFINE_MUTEX(cpufreq_list_lock);
-static DEFINE_PER_CPU(struct freq_qos_request, qos_req);
+static DEFINE_MUTEX(thermal_buffer_lock);
 
+#if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 static struct workqueue_struct *screen_state_wq;
 static struct delayed_work screen_state_dw;
+#endif
 
 static int cpufreq_set_level(struct cpufreq_device *cdev, unsigned long state)
 {
-	/* Request state should be less than max_level */
-	if (WARN_ON(state > cdev->max_level))
-		return -EINVAL;
+	int ret;
 
-	/* Check if the old cooling action is same as new cooling action */
+	if (state > cdev->max_level)
+		return -EINVAL;
 	if (cdev->cpufreq_state == state)
 		return 0;
-
-	cdev->cpufreq_state = state;
-
-	return freq_qos_update_request(cdev->qos_req,
-				       cdev->freq_table[state].frequency);
+	ret = freq_qos_update_request(&cdev->qos_req,
+				     cdev->freq_table[state].frequency);
+	if (ret >= 0)
+		cdev->cpufreq_state = state;
+	return ret < 0 ? ret : 0;
 }
 
-void cpu_limits_set_level(unsigned int cpu, unsigned int max_freq)
+static int cpu_limits_set_level(unsigned int cpu, unsigned int max_freq)
 {
-	struct cpufreq_device *cpufreq_dev;
-	unsigned int level = 0;
+	struct cpufreq_device *cdev;
+	unsigned int level;
+	int ret = -ENODEV;
 
-	list_for_each_entry(cpufreq_dev, &cpufreq_dev_list, node) {
-		if (cpufreq_dev->id == cpu) {
-			for (level = 0; level <= cpufreq_dev->max_level;
-			     level++) {
-				int target_freq =
-					cpufreq_dev->freq_table[level].frequency;
-				if (max_freq >= target_freq) {
-					cpufreq_set_level(cpufreq_dev, level);
-					break;
-				}
-			}
-			break;
-		}
+	if (cpu >= nr_cpu_ids || !cpu_possible(cpu))
+		return -EINVAL;
+	mutex_lock(&cpufreq_list_lock);
+	list_for_each_entry(cdev, &cpufreq_dev_list, node) {
+		if (!cpumask_test_cpu(cpu, cdev->policy->related_cpus))
+			continue;
+		for (level = 0; level < cdev->max_level; level++)
+			if (max_freq >= cdev->freq_table[level].frequency)
+				break;
+		ret = cpufreq_set_level(cdev, level);
+		break;
 	}
+	mutex_unlock(&cpufreq_list_lock);
+	return ret;
 }
 
 static unsigned int find_next_max(struct cpufreq_frequency_table *table,
@@ -174,87 +173,109 @@ static unsigned int find_next_max(struct cpufreq_frequency_table *table,
 	return max;
 }
 
-static int cpu_thermal_init(void)
-{
-	int cpu, ret;
-	struct cpufreq_policy *policy;
-	struct freq_qos_request *req;
-
-	for_each_possible_cpu(cpu) {
-		unsigned int i;
-		unsigned int freq;
-		struct cpufreq_device *cpufreq_dev;
-
-		req = &per_cpu(qos_req, cpu);
-		policy = cpufreq_cpu_get(cpu);
-		if (!policy) {
-			pr_err("%s: cpufreq policy not found for cpu%d\n",
-			       __func__, cpu);
-			return -ESRCH;
-		}
-		printk(KERN_ERR "%s cpu=%d\n", __func__, cpu);
-
-		i = cpufreq_table_count_valid_entries(policy);
-		if (!i) {
-			pr_debug(
-				"%s: CPUFreq table not found or has no valid entries\n",
-				__func__);
-			return -ENODEV;
-		}
-
-		cpufreq_dev = kzalloc(sizeof(*cpufreq_dev), GFP_KERNEL);
-		if (!cpufreq_dev)
-			return -ENOMEM;
-
-		cpufreq_dev->policy = policy;
-		cpufreq_dev->qos_req = req;
-
-		/* max_level is an index, not a counter */
-		cpufreq_dev->max_level = i - 1;
-		cpufreq_dev->id = policy->cpu;
-
-		cpufreq_dev->freq_table = kmalloc_array(
-			i, sizeof(*cpufreq_dev->freq_table), GFP_KERNEL);
-		if (!cpufreq_dev->freq_table)
-			return -ENOMEM;
-
-		/* Fill freq-table in descending order of frequencies */
-		for (i = 0, freq = -1; i <= cpufreq_dev->max_level; i++) {
-			freq = find_next_max(policy->freq_table, freq);
-			cpufreq_dev->freq_table[i].frequency = freq;
-
-			/* Warn for duplicate entries */
-			if (!freq)
-				pr_warn("%s: table has duplicate entries\n",
-					__func__);
-			else
-				pr_debug("%s: freq:%u KHz\n", __func__, freq);
-		}
-
-		ret = freq_qos_add_request(
-			&policy->constraints, cpufreq_dev->qos_req,
-			FREQ_QOS_MAX, cpufreq_dev->freq_table[0].frequency);
-		if (ret < 0) {
-			pr_err("%s: Failed to add freq constraint (%d)\n",
-			       __func__, ret);
-			return ret;
-		}
-		mutex_lock(&cpufreq_list_lock);
-		list_add(&cpufreq_dev->node, &cpufreq_dev_list);
-		mutex_unlock(&cpufreq_list_lock);
-	}
-	return ret;
-}
-
-static void destory_thermal_cpu(void)
+static void destroy_thermal_cpu(void)
 {
 	struct cpufreq_device *priv, *tmp;
+
+	mutex_lock(&cpufreq_list_lock);
 	list_for_each_entry_safe(priv, tmp, &cpufreq_dev_list, node) {
-		freq_qos_remove_request(priv->qos_req);
+		freq_qos_remove_request(&priv->qos_req);
 		list_del(&priv->node);
+		cpufreq_cpu_put(priv->policy);
 		kfree(priv->freq_table);
 		kfree(priv);
 	}
+	mutex_unlock(&cpufreq_list_lock);
+}
+
+static int cpu_thermal_init(void)
+{
+	cpumask_t visited;
+	struct cpufreq_policy *policy;
+	struct cpufreq_device *cdev;
+	unsigned int count, i, freq;
+	int cpu, ret;
+
+	cpumask_clear(&visited);
+	for_each_possible_cpu(cpu) {
+		if (cpumask_test_cpu(cpu, &visited))
+			continue;
+		policy = cpufreq_cpu_get(cpu);
+		if (!policy) {
+			ret = -ENODEV;
+			goto err_cleanup;
+		}
+		if (!policy->freq_table) {
+			ret = -ENODEV;
+			goto err_put_policy;
+		}
+		count = cpufreq_table_count_valid_entries(policy);
+		if (!count) {
+			ret = -ENODEV;
+			goto err_put_policy;
+		}
+		cdev = kzalloc(sizeof(*cdev), GFP_KERNEL);
+		if (!cdev) {
+			ret = -ENOMEM;
+			goto err_put_policy;
+		}
+		cdev->freq_table = kmalloc_array(count,
+					       sizeof(*cdev->freq_table), GFP_KERNEL);
+		if (!cdev->freq_table) {
+			ret = -ENOMEM;
+			goto err_free_device;
+		}
+		for (i = 0, freq = UINT_MAX; i < count; i++) {
+			freq = find_next_max(policy->freq_table, freq);
+			if (!freq)
+				break;
+			cdev->freq_table[i].frequency = freq;
+		}
+		if (!i) {
+			ret = -ENODEV;
+			goto err_free_table;
+		}
+		cdev->max_level = i - 1;
+		cdev->policy = policy;
+		ret = freq_qos_add_request(&policy->constraints, &cdev->qos_req,
+					  FREQ_QOS_MAX, cdev->freq_table[0].frequency);
+		if (ret < 0)
+			goto err_free_table;
+		list_add_tail(&cdev->node, &cpufreq_dev_list);
+		cpumask_or(&visited, &visited, policy->related_cpus);
+	}
+	return 0;
+
+err_free_table:
+	kfree(cdev->freq_table);
+err_free_device:
+	kfree(cdev);
+err_put_policy:
+	cpufreq_cpu_put(policy);
+err_cleanup:
+	destroy_thermal_cpu();
+	return ret;
+}
+
+static ssize_t thermal_buffer_show(char *buf, const char *value)
+{
+	ssize_t ret;
+
+	mutex_lock(&thermal_buffer_lock);
+	ret = sysfs_emit(buf, "%s", value);
+	mutex_unlock(&thermal_buffer_lock);
+	return ret;
+}
+
+static void thermal_buffer_store(char *dst, size_t size,
+				 const char *buf, size_t len)
+{
+	size_t count = min(len, size - 1);
+
+	mutex_lock(&thermal_buffer_lock);
+	memcpy(dst, buf, count);
+	dst[count] = '\0';
+	mutex_unlock(&thermal_buffer_lock);
 }
 
 static ssize_t thermal_temp_state_show(struct device *dev,
@@ -267,9 +288,11 @@ static ssize_t thermal_temp_state_store(struct device *dev,
 					struct device_attribute *attr,
 					const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&temp_state, val);
 
@@ -290,7 +313,8 @@ static ssize_t tzdriver_current_mode_store(struct device *dev,
 	int retVal = 0;
 	int value;
 
-	value = simple_strtol(buf, NULL, 10);
+	if (kstrtoint(buf, 10, &value))
+		return -EINVAL;
 
 	if ((value != GAME_MODE) && (value != NON_GAME_MODE))
 		return len;
@@ -326,15 +350,15 @@ static ssize_t cpu_limits_store(struct device *dev,
 {
 	unsigned int cpu;
 	unsigned int max;
+	int ret;
 
 	if (sscanf(buf, "cpu%u %u", &cpu, &max) != 2) {
 		pr_err("input param error, can not prase param\n");
 		return -EINVAL;
 	}
 
-	cpu_limits_set_level(cpu, max);
-
-	return len;
+	ret = cpu_limits_set_level(cpu, max);
+	return ret ? ret : len;
 }
 
 static DEVICE_ATTR(cpu_limits, 0664, cpu_limits_show, cpu_limits_store);
@@ -349,8 +373,11 @@ static ssize_t thermal_max_brightness_store(struct device *dev,
 					    struct device_attribute *attr,
 					    const char *buf, size_t len)
 {
-	int val = -1;
-	val = simple_strtol(buf, NULL, 10);
+	int val, ret;
+
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 	atomic_set(&thermal_max_brightness, val);
 	return len;
 }
@@ -361,7 +388,7 @@ static ssize_t thermal_screen_state_show(struct device *dev,
 					 struct device_attribute *attr,
 					 char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, "%d\n", screen_state);
+	return snprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(screen_state));
 }
 
 static DEVICE_ATTR(screen_state, 0664, thermal_screen_state_show, NULL);
@@ -376,13 +403,15 @@ static ssize_t thermal_sconfig_store(struct device *dev,
 				     struct device_attribute *attr,
 				     const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&switch_mode, val);
 
-#if IS_ENABLED(CONFIG_XM_POWER_SUPPLY)
+#if IS_REACHABLE(CONFIG_XM_POWER_SUPPLY)
 	mca_smartchg_set_scene(val);
 #endif
 
@@ -392,15 +421,14 @@ static ssize_t thermal_sconfig_store(struct device *dev,
 static ssize_t thermal_boost_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, boost_buf);
+	return thermal_buffer_show(buf, boost_buf);
 }
 
 static ssize_t thermal_boost_store(struct device *dev,
 				   struct device_attribute *attr,
 				   const char *buf, size_t len)
 {
-	int ret;
-	ret = snprintf(boost_buf, BOOST_BUFFER_SIZE, buf);
+	thermal_buffer_store(boost_buf, sizeof(boost_buf), buf, len);
 	return len;
 }
 
@@ -415,9 +443,11 @@ static ssize_t thermal_balance_mode_store(struct device *dev,
 					  struct device_attribute *attr,
 					  const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&balance_mode, val);
 
@@ -437,9 +467,11 @@ thermal_market_download_limit_store(struct device *dev,
 				    struct device_attribute *attr,
 				    const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&market_download_limit, val);
 	return len;
@@ -454,9 +486,11 @@ static ssize_t thermal_wifi_limit_store(struct device *dev,
 					struct device_attribute *attr,
 					const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&wifi_limit, val);
 	return len;
@@ -475,9 +509,11 @@ static ssize_t thermal_flash_state_store(struct device *dev,
 					 struct device_attribute *attr,
 					 const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&flash_state, val);
 	return len;
@@ -501,9 +537,6 @@ static ssize_t thermal_board_sensor_show(struct device *dev,
 					 struct device_attribute *attr,
 					 char *buf)
 {
-	if (!board_sensor)
-		board_sensor = "invalid";
-
 	return snprintf(buf, PAGE_SIZE, "%s", board_sensor);
 }
 
@@ -513,21 +546,24 @@ static ssize_t thermal_board_sensor_temp_show(struct device *dev,
 					      struct device_attribute *attr,
 					      char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, board_sensor_temp);
+	return thermal_buffer_show(buf, board_sensor_temp);
 }
 
 static ssize_t thermal_board_sensor_temp_store(struct device *dev,
 					       struct device_attribute *attr,
 					       const char *buf, size_t len)
 {
-#if IS_ENABLED(CONFIG_XM_POWER_SUPPLY)
-	int temp;
+#if IS_REACHABLE(CONFIG_XM_POWER_SUPPLY)
+	int temp, ret;
+
+	ret = kstrtoint(buf, 10, &temp);
+	if (ret)
+		return ret;
 #endif
 
-	snprintf(board_sensor_temp, BOARD__BUFFER_SIZE, buf);
+	thermal_buffer_store(board_sensor_temp, sizeof(board_sensor_temp), buf, len);
 
-#if IS_ENABLED(CONFIG_XM_POWER_SUPPLY)
-	temp = simple_strtol(buf, NULL, 10);
+#if IS_REACHABLE(CONFIG_XM_POWER_SUPPLY)
 	mca_event_block_notify(MCA_EVENT_TYPE_THERMAL_TEMP,
 			       MCA_EVENT_THERMAL_BOARD_TEMP_CHANGE, &temp);
 #endif
@@ -551,14 +587,14 @@ static ssize_t thermal_ambient_sensor_temp_show(struct device *dev,
 						struct device_attribute *attr,
 						char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, ambient_sensor_temp);
+	return thermal_buffer_show(buf, ambient_sensor_temp);
 }
 
 static ssize_t thermal_ambient_sensor_temp_store(struct device *dev,
 						 struct device_attribute *attr,
 						 const char *buf, size_t len)
 {
-	snprintf(ambient_sensor_temp, BOARD__BUFFER_SIZE, buf);
+	thermal_buffer_store(ambient_sensor_temp, sizeof(ambient_sensor_temp), buf, len);
 	return len;
 }
 
@@ -569,14 +605,14 @@ static ssize_t thermal_board_sensor_second_temp_show(struct device *dev,
 						     struct device_attribute *attr,
 						     char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, board_sensor_second_temp);
+	return thermal_buffer_show(buf, board_sensor_second_temp);
 }
 
 static ssize_t thermal_board_sensor_second_temp_store(struct device *dev,
 						      struct device_attribute *attr,
 						      const char *buf, size_t len)
 {
-	snprintf(board_sensor_second_temp, BOARD__BUFFER_SIZE, buf);
+	thermal_buffer_store(board_sensor_second_temp, sizeof(board_sensor_second_temp), buf, len);
 	return len;
 }
 
@@ -588,14 +624,14 @@ static ssize_t thermal_board_sensor_other_temp_show(struct device *dev,
 						    struct device_attribute *attr,
 						    char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, board_sensor_other_temp);
+	return thermal_buffer_show(buf, board_sensor_other_temp);
 }
 
 static ssize_t thermal_board_sensor_other_temp_store(struct device *dev,
 						     struct device_attribute *attr,
 						     const char *buf, size_t len)
 {
-	snprintf(board_sensor_other_temp, BOARD__BUFFER_SIZE, buf);
+	thermal_buffer_store(board_sensor_other_temp, sizeof(board_sensor_other_temp), buf, len);
 	return len;
 }
 
@@ -615,9 +651,11 @@ static ssize_t thermal_board_sensor_temp_comp_store(struct device *dev,
 						    struct device_attribute *attr,
 						    const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&board_sensor_temp_comp_default, val);
 
@@ -640,9 +678,11 @@ static ssize_t thermal_cpu_nolimit_temp_store(struct device *dev,
 					      struct device_attribute *attr,
 					      const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&cpu_nolimit_temp_default, val);
 
@@ -662,9 +702,11 @@ static ssize_t thermal_torch_level_store(struct device *dev,
 					 struct device_attribute *attr,
 					 const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&torch_level, val);
 
@@ -685,9 +727,11 @@ static ssize_t thermal_torch_real_level_store(struct device *dev,
 					      struct device_attribute *attr,
 					      const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&torch_real_level, val);
 
@@ -708,9 +752,11 @@ static ssize_t thermal_boot_complete_store(struct device *dev,
 					   struct device_attribute *attr,
 					   const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&boot_complete, val);
 
@@ -730,9 +776,11 @@ static ssize_t cloud_game_store(struct device *dev,
 				struct device_attribute *attr, const char *buf,
 				size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&cloud_game, val);
 
@@ -751,9 +799,11 @@ static ssize_t display_therm_temp_store(struct device *dev,
 					struct device_attribute *attr,
 					const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&display_therm_temp, val);
 
@@ -773,9 +823,11 @@ static ssize_t thermal_dynamic_tj_store(struct device *dev,
 					struct device_attribute *attr,
 					const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&dynamic_tj, val);
 
@@ -795,9 +847,11 @@ static ssize_t thermal_ntn_limit_store(struct device *dev,
 				       struct device_attribute *attr,
 				       const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&ntn_limit, val);
 
@@ -817,9 +871,11 @@ static ssize_t super_hdr_store(struct device *dev,
 			       struct device_attribute *attr, const char *buf,
 			       size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&super_hdr, val);
 
@@ -838,9 +894,11 @@ static ssize_t voice_limit_store(struct device *dev,
 				 struct device_attribute *attr, const char *buf,
 				 size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&voice_limit, val);
 
@@ -859,9 +917,11 @@ static ssize_t thermal_modem_limit_store(struct device *dev,
 					 struct device_attribute *attr,
 					 const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&modem_limit, val);
 	return len;
@@ -880,9 +940,11 @@ static ssize_t thermal_poor_modem_limit_store(struct device *dev,
 					      struct device_attribute *attr,
 					      const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&poor_modem_limit, val);
 	return len;
@@ -901,9 +963,11 @@ static ssize_t thermal_modem_level_store(struct device *dev,
 					 struct device_attribute *attr,
 					 const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&modem_level, val);
 	return len;
@@ -923,9 +987,11 @@ static ssize_t thermal_atc_enable_store(struct device *dev,
 					struct device_attribute *attr,
 					const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&atc_mode, val);
 
@@ -948,9 +1014,11 @@ static ssize_t thermal_charger_temp_store(struct device *dev,
 					  struct device_attribute *attr,
 					  const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&charger_mode, val);
 
@@ -963,7 +1031,7 @@ static DEVICE_ATTR(charger_temp, 0664, thermal_charger_temp_show,
 static ssize_t thermal_usb_online_show(struct device *dev,
 				       struct device_attribute *attr, char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, "%d\n", usb_state.usb_online);
+	return snprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(usb_state.usb_online));
 }
 
 static DEVICE_ATTR(usb_online, 0664, thermal_usb_online_show, NULL);
@@ -971,27 +1039,16 @@ static DEVICE_ATTR(usb_online, 0664, thermal_usb_online_show, NULL);
 static int usb_online_callback(struct notifier_block *nb, unsigned long val,
 			       void *data)
 {
-	static struct power_supply *usb_psy;
 	struct power_supply *psy = data;
-	union power_supply_propval ret = {
-		0,
-	};
-	int err = 0;
-	if (strcmp(psy->desc->name, "usb"))
-		return NOTIFY_OK;
-	if (!usb_psy)
-		usb_psy = power_supply_get_by_name("usb");
-	if (usb_psy) {
-		err = power_supply_get_property(usb_psy,
-						POWER_SUPPLY_PROP_ONLINE, &ret);
-		if (err) {
-			pr_err("usb online read error:%d\n", err);
-			return err;
-		}
-		usb_state.usb_online = ret.intval;
-		if (mi_thermal_dev.dev)
-			schedule_delayed_work(&mi_thermal_dev.work, 0);
-	}
+	union power_supply_propval online;
+
+	if (val != PSY_EVENT_PROP_CHANGED || !psy ||
+	    strcmp(psy->desc->name, "usb"))
+		return NOTIFY_DONE;
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online))
+		return NOTIFY_DONE;
+	WRITE_ONCE(usb_state.usb_online, online.intval);
+	schedule_delayed_work(&mi_thermal_dev.work, 0);
 	return NOTIFY_OK;
 }
 #endif
@@ -1003,8 +1060,11 @@ static int of_parse_thermal_message(void)
 	if (!np)
 		return -EINVAL;
 
-	if (of_property_read_string(np, "board-sensor", &board_sensor))
+	if (of_property_read_string(np, "board-sensor", &board_sensor)) {
+		of_node_put(np);
 		return -EINVAL;
+	}
+	of_node_put(np);
 
 	pr_info("%s board sensor: %s\n", __func__, board_sensor);
 
@@ -1022,9 +1082,11 @@ static ssize_t thermal_powersave_mode_store(struct device *dev,
 					    struct device_attribute *attr,
 					    const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&powersave_mode, val);
 
@@ -1044,9 +1106,11 @@ static ssize_t thermal_power_level_store(struct device *dev,
 					 struct device_attribute *attr,
 					 const char *buf, size_t len)
 {
-	int val = -1;
+	int val, ret;
 
-	val = simple_strtol(buf, NULL, 10);
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
 
 	atomic_set(&power_level, val);
 
@@ -1106,6 +1170,7 @@ static struct attribute *mi_thermal_dev_attr_group[] = {
 	NULL,
 };
 
+#if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 static const char *get_screen_state_name(int mode)
 {
 	switch (mode) {
@@ -1133,6 +1198,7 @@ screen_state_for_thermal_callback(enum panel_event_notifier_tag tag,
 	if (notification->notif_data.early_trigger) {
 		return;
 	}
+	mutex_lock(&thermal_buffer_lock);
 	if (tag == PANEL_EVENT_NOTIFICATION_PRIMARY) {
 		switch (notification->notif_type) {
 		case DRM_PANEL_EVENT_UNBLANK:
@@ -1143,8 +1209,10 @@ screen_state_for_thermal_callback(enum panel_event_notifier_tag tag,
 			screen_light = screen_light & 0x2;
 			break;
 		case DRM_PANEL_EVENT_FPS_CHANGE:
+			mutex_unlock(&thermal_buffer_lock);
 			return;
 		default:
+			mutex_unlock(&thermal_buffer_lock);
 			return;
 		}
 		printk(KERN_ERR "%s: %s, screen_light = %d, %s\n", __func__,
@@ -1162,8 +1230,10 @@ screen_state_for_thermal_callback(enum panel_event_notifier_tag tag,
 			screen_light = screen_light & 0x1;
 			break;
 		case DRM_PANEL_EVENT_FPS_CHANGE:
+			mutex_unlock(&thermal_buffer_lock);
 			return;
 		default:
+			mutex_unlock(&thermal_buffer_lock);
 			return;
 		}
 		printk(KERN_ERR "%s: %s, sencondery_screen_light = %d, %s\n",
@@ -1173,12 +1243,12 @@ screen_state_for_thermal_callback(enum panel_event_notifier_tag tag,
 	}
 #endif
 	if (screen_light) {
-		screen_state = 1;
+		WRITE_ONCE(screen_state, 1);
 		printk(KERN_ERR
 		       "%s: screen_light = %d, so screen_state = %d, %s\n",
 		       __func__, screen_light, screen_state, board_sensor_temp);
 	} else {
-		screen_state = 0;
+		WRITE_ONCE(screen_state, 0);
 		printk(KERN_ERR
 		       "%s: screen_light = %d, so screen_state = %d, %s\n",
 		       __func__, screen_light, screen_state, board_sensor_temp);
@@ -1187,6 +1257,7 @@ screen_state_for_thermal_callback(enum panel_event_notifier_tag tag,
 		sysfs_notify(&mi_thermal_dev.dev->kobj, NULL, "screen_state");
 		screen_last_status = screen_state;
 	}
+	mutex_unlock(&thermal_buffer_lock);
 }
 
 static int thermal_check_panel(struct device_node *np)
@@ -1254,121 +1325,76 @@ out:
 	return 0;
 }
 
-static void create_thermal_message_node(void)
-{
-	int ret = 0;
-	struct kernfs_node *sysfs_sd = NULL;
-	struct kernfs_node *thermal_sd = NULL;
-	struct kernfs_node *class_sd = NULL;
-	const struct class *cls = NULL;
-	struct subsys_private *cp = NULL;
-	struct kobject *kobj_tmp = NULL;
+#endif
 
-	sysfs_sd = kernel_kobj->sd->parent;
-	if (!sysfs_sd) {
-		printk(KERN_ERR "%s: sysfs_sd is NULL\n", __func__);
-	} else {
-		class_sd = kernfs_find_and_get(sysfs_sd, "class");
-		if (!class_sd) {
-			printk(KERN_ERR "%s:can not find class_sd\n", __func__);
-		} else {
-			thermal_sd = kernfs_find_and_get(class_sd, "thermal");
-			if (thermal_sd) {
-				kobj_tmp = (struct kobject *)thermal_sd->priv;
-				if (kobj_tmp) {
-					cp = to_subsys_private(kobj_tmp);
-					cls = cp->class;
-				} else {
-					printk(KERN_ERR
-					       "%s:can not find thermal kobj\n",
-					       __func__);
-				}
-			} else {
-				printk(KERN_ERR "%s:can not find thermal_sd\n",
-				       __func__);
-			}
-		}
+static const struct class *thermal_message_class(void)
+{
+	struct kernfs_node *class_sd, *thermal_sd;
+	const struct class *cls = NULL;
+
+	class_sd = kernfs_find_and_get(kernel_kobj->sd->parent, "class");
+	if (!class_sd)
+		return NULL;
+	thermal_sd = kernfs_find_and_get(class_sd, "thermal");
+	if (thermal_sd && thermal_sd->priv)
+		cls = to_subsys_private(thermal_sd->priv)->class;
+	kernfs_put(thermal_sd);
+	kernfs_put(class_sd);
+	return cls;
+}
+
+static int create_thermal_nodes(void)
+{
+	const struct class *cls = thermal_message_class();
+	int ret;
+
+	if (!cls)
+		return -ENODEV;
+	mi_thermal_dev.attrs.attrs = mi_thermal_dev_attr_group;
+	mi_powersave_dev.attrs.attrs = mi_powersave_dev_attr_group;
+	mi_thermal_dev.dev = device_create(cls, NULL, 0, NULL, "thermal_message");
+	if (IS_ERR(mi_thermal_dev.dev)) {
+		ret = PTR_ERR(mi_thermal_dev.dev);
+		mi_thermal_dev.dev = NULL;
+		return ret;
 	}
-	if (!mi_thermal_dev.class && cls) {
-		mi_thermal_dev.class = cls;
-		mi_thermal_dev.dev = device_create(mi_thermal_dev.class, NULL,
-						   'H', NULL,
-						   "thermal_message");
-		if (!mi_thermal_dev.dev) {
-			pr_err("%s create device dev err\n", __func__);
-			return;
-		}
-		mi_thermal_dev.attrs.attrs = mi_thermal_dev_attr_group;
-		ret = sysfs_create_group(&mi_thermal_dev.dev->kobj,
-					 &mi_thermal_dev.attrs);
-		if (ret) {
-			pr_err("%s ERROR: Cannot create sysfs structure!:%d\n",
-			       __func__, ret);
-			return;
-		}
+	ret = sysfs_create_group(&mi_thermal_dev.dev->kobj, &mi_thermal_dev.attrs);
+	if (ret)
+		goto err_thermal;
+	mi_powersave_dev.dev = device_create(cls, NULL, 0, NULL, "power_save");
+	if (IS_ERR(mi_powersave_dev.dev)) {
+		ret = PTR_ERR(mi_powersave_dev.dev);
+		mi_powersave_dev.dev = NULL;
+		goto err_thermal;
+	}
+	ret = sysfs_create_group(&mi_powersave_dev.dev->kobj, &mi_powersave_dev.attrs);
+	if (!ret)
+		return 0;
+	device_unregister(mi_powersave_dev.dev);
+	mi_powersave_dev.dev = NULL;
+err_thermal:
+	device_unregister(mi_thermal_dev.dev);
+	mi_thermal_dev.dev = NULL;
+	return ret;
+}
+
+static void destroy_thermal_nodes(void)
+{
+	if (mi_powersave_dev.dev) {
+		device_unregister(mi_powersave_dev.dev);
+		mi_powersave_dev.dev = NULL;
+	}
+	if (mi_thermal_dev.dev) {
+		device_unregister(mi_thermal_dev.dev);
+		mi_thermal_dev.dev = NULL;
 	}
 }
 
-static void create_mi_powersave_node(void)
-{
-	int ret = 0;
-	struct kernfs_node *sysfs_sd = NULL;
-	struct kernfs_node *thermal_sd = NULL;
-	struct kernfs_node *class_sd = NULL;
-	const struct class *cls = NULL;
-	struct subsys_private *cp = NULL;
-	struct kobject *kobj_tmp = NULL;
-
-	sysfs_sd = kernel_kobj->sd->parent;
-	if (!sysfs_sd) {
-		printk(KERN_ERR "%s: sysfs_sd is NULL\n", __func__);
-	} else {
-		class_sd = kernfs_find_and_get(sysfs_sd, "class");
-		if (!class_sd) {
-			printk(KERN_ERR "%s:can not find class_sd\n", __func__);
-		} else {
-			thermal_sd = kernfs_find_and_get(class_sd, "thermal");
-			if (thermal_sd) {
-				kobj_tmp = (struct kobject *)thermal_sd->priv;
-				if (kobj_tmp) {
-					cp = to_subsys_private(kobj_tmp);
-					cls = cp->class;
-				} else {
-					printk(KERN_ERR
-					       "%s:can not find thermal kobj\n",
-					       __func__);
-				}
-			} else {
-				printk(KERN_ERR "%s:can not find thermal_sd\n",
-				       __func__);
-			}
-		}
-	}
-	if (!mi_powersave_dev.class && cls) {
-		mi_powersave_dev.class = cls;
-		mi_powersave_dev.dev = device_create(mi_powersave_dev.class, NULL,
-						     'H', NULL, "power_save");
-		if (!mi_powersave_dev.dev) {
-			pr_err("%s create device dev err\n", __func__);
-			return;
-		}
-		mi_powersave_dev.attrs.attrs = mi_powersave_dev_attr_group;
-		ret = sysfs_create_group(&mi_powersave_dev.dev->kobj,
-					 &mi_powersave_dev.attrs);
-		if (ret) {
-			pr_err("%s ERROR: Cannot create sysfs structure!:%d\n",
-			       __func__, ret);
-			return;
-		}
-	}
-}
-
+#if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 static void screen_state_check(struct work_struct *work)
 {
-#if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 	struct device_node *node;
 	void *pvt_data = NULL;
-	int error = 0;
 	static int retry_count = 10;
 
 	node = of_find_node_by_name(NULL, "thermal-screen");
@@ -1377,18 +1403,22 @@ static void screen_state_check(struct work_struct *work)
 		return;
 	}
 
-	error = thermal_check_panel(node);
+	thermal_check_panel(node);
+	of_node_put(node);
 	if (prim_panel) {
 		if (!cookie) {
 			cookie = panel_event_notifier_register(
 				PANEL_EVENT_NOTIFICATION_PRIMARY,
 				PANEL_EVENT_NOTIFIER_CLIENT_THERMAL, prim_panel,
 				screen_state_for_thermal_callback, pvt_data);
-			if (IS_ERR(cookie))
+			if (IS_ERR(cookie)) {
+				cookie = NULL;
+				if (retry_count-- > 0)
+					queue_delayed_work(screen_state_wq, &screen_state_dw, 5 * HZ);
 				printk(KERN_ERR
 				       "%s:Failed to register for prim_panel events\n",
 				       __func__);
-			else
+			} else
 				printk(KERN_ERR
 				       "%s:prim_panel_event_notifier_register register succeed\n",
 				       __func__);
@@ -1408,11 +1438,14 @@ static void screen_state_check(struct work_struct *work)
 				PANEL_EVENT_NOTIFIER_CLIENT_THERMAL_SECOND,
 				sec_panel, screen_state_for_thermal_callback,
 				pvt_data);
-			if (IS_ERR(cookie_sec))
+			if (IS_ERR(cookie_sec)) {
+				cookie_sec = NULL;
+				if (retry_count_sec-- > 0)
+					queue_delayed_work(screen_state_wq, &screen_state_dw, 5 * HZ);
 				printk(KERN_ERR
 				       "%s:Failed to register for sec_panel events\n",
 				       __func__);
-			else
+			} else
 				printk(KERN_ERR
 				       "%s:sec_panel_event_notifier_register register succeed\n",
 				       __func__);
@@ -1425,28 +1458,8 @@ static void screen_state_check(struct work_struct *work)
 		queue_delayed_work(screen_state_wq, &screen_state_dw, 5 * HZ);
 	}
 #endif
+}
 #endif
-}
-
-static void destroy_thermal_message_node(void)
-{
-	printk(KERN_ERR "%s:destroy_thermal_message_node", __func__);
-	sysfs_remove_group(&mi_thermal_dev.dev->kobj, &mi_thermal_dev.attrs);
-	if (NULL != mi_thermal_dev.class) {
-		device_destroy(mi_thermal_dev.class, 'H');
-		mi_thermal_dev.class = NULL;
-	}
-}
-
-static void destroy_mi_powersave_node(void)
-{
-	printk(KERN_ERR "%s:destroy_mi_powersave_node", __func__);
-	sysfs_remove_group(&mi_powersave_dev.dev->kobj, &mi_powersave_dev.attrs);
-	if (NULL != mi_powersave_dev.class) {
-		device_destroy(mi_powersave_dev.class, 'H');
-		mi_powersave_dev.class = NULL;
-	}
-}
 
 #ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
 static void usb_online_work(struct work_struct *work)
@@ -1457,69 +1470,79 @@ static void usb_online_work(struct work_struct *work)
 
 static int __init mi_thermal_interface_init(void)
 {
-	int result;
+	int ret;
+#ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
+	struct power_supply *psy;
+#endif
 
+	ret = cpu_thermal_init();
+	if (ret)
+		return ret;
+	ret = of_parse_thermal_message();
+	if (ret)
+		pr_warn("thermal-message board sensor unavailable: %d\n", ret);
+	ret = create_thermal_nodes();
+	if (ret)
+		goto err_cpu;
+#ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
+	INIT_DELAYED_WORK(&mi_thermal_dev.work, usb_online_work);
+	usb_state.psy_nb.notifier_call = usb_online_callback;
+	ret = power_supply_reg_notifier(&usb_state.psy_nb);
+	if (ret)
+		goto err_nodes;
+	psy = power_supply_get_by_name("usb");
+	if (psy) {
+		usb_online_callback(&usb_state.psy_nb, PSY_EVENT_PROP_CHANGED, psy);
+		power_supply_put(psy);
+	}
+#endif
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 	screen_state_wq = create_singlethread_workqueue("screen_state_wq");
-	if (screen_state_wq) {
-		INIT_DELAYED_WORK(&screen_state_dw, screen_state_check);
-		queue_delayed_work(screen_state_wq, &screen_state_dw, 5 * HZ);
+	if (!screen_state_wq) {
+		ret = -ENOMEM;
+		goto err_notifier;
 	}
-#endif
-
-	cpu_thermal_init();
-	result = of_parse_thermal_message();
-	if (result)
-		printk(KERN_ERR
-		       "%s:Thermal: Can not parse thermal message node, return %d\n",
-		       __func__, result);
-	create_thermal_message_node();
-	create_mi_powersave_node();
-
-#ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
-	usb_state.psy_nb.notifier_call = usb_online_callback;
-	result = power_supply_reg_notifier(&usb_state.psy_nb);
-	if (result < 0) {
-		pr_err("usb online notifier registration error. return: %d\n",
-		       result);
-	}
-
-	INIT_DELAYED_WORK(&mi_thermal_dev.work, usb_online_work);
+	INIT_DELAYED_WORK(&screen_state_dw, screen_state_check);
+	queue_delayed_work(screen_state_wq, &screen_state_dw, 5 * HZ);
 #endif
 	return 0;
+
+#if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
+err_notifier:
+#ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
+	power_supply_unreg_notifier(&usb_state.psy_nb);
+	cancel_delayed_work_sync(&mi_thermal_dev.work);
+#endif
+#endif
+#if defined(CONFIG_MI_THERMAL_MULTI_CHARGE) || (defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL))
+#ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
+err_nodes:
+#endif
+	destroy_thermal_nodes();
+#endif
+err_cpu:
+	destroy_thermal_cpu();
+	return ret;
 }
 
 static void __exit mi_thermal_interface_exit(void)
 {
 #ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
-	if (mi_thermal_dev.dev)
-		cancel_delayed_work_sync(&mi_thermal_dev.work);
+	power_supply_unreg_notifier(&usb_state.psy_nb);
+	cancel_delayed_work_sync(&mi_thermal_dev.work);
 #endif
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
-	if (screen_state_wq) {
-		cancel_delayed_work_sync(&screen_state_dw);
-		destroy_workqueue(screen_state_wq);
-	}
-
-	if (prim_panel && !IS_ERR(cookie)) {
+	cancel_delayed_work_sync(&screen_state_dw);
+	destroy_workqueue(screen_state_wq);
+	if (cookie)
 		panel_event_notifier_unregister(cookie);
-	} else {
-		printk(KERN_ERR
-		       "%s:prim_panel_event_notifier_unregister falt\n",
-		       __func__);
-	}
 #if IS_ENABLED(CONFIG_HAVE_MULTI_SCREEN)
-	if (sec_panel && !IS_ERR(cookie_sec)) {
+	if (cookie_sec)
 		panel_event_notifier_unregister(cookie_sec);
-	} else {
-		printk(KERN_ERR "%s:sec_panel_event_notifier_unregister falt\n",
-		       __func__);
-	}
 #endif
 #endif
-	destroy_thermal_message_node();
-	destroy_mi_powersave_node();
-	destory_thermal_cpu();
+	destroy_thermal_nodes();
+	destroy_thermal_cpu();
 }
 
 module_init(mi_thermal_interface_init);

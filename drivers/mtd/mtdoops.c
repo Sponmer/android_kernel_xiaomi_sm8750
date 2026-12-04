@@ -21,9 +21,10 @@
 #include <linux/timekeeping.h>
 #include <linux/mtd/mtd.h>
 #include <linux/kmsg_dump.h>
+#include <linux/reboot.h>
 
 /* Maximum MTD partition size */
-#define MTDOOPS_MAX_MTD_SIZE (8 * 1024 * 1024)
+#define MTDOOPS_MAX_MTD_SIZE (16 * 1024 * 1024)
 
 static unsigned long record_size = 4096;
 module_param(record_size, ulong, 0400);
@@ -40,6 +41,11 @@ module_param(dump_oops, int, 0600);
 MODULE_PARM_DESC(dump_oops,
 		"set to 1 to dump oopses, 0 to only dump panics (default 1)");
 
+static bool record_reboot;
+module_param(record_reboot, bool, 0400);
+MODULE_PARM_DESC(record_reboot,
+		"record orderly restart/poweroff callers before device shutdown");
+
 #define MTDOOPS_KERNMSG_MAGIC_v1 0x5d005d00  /* Original */
 #define MTDOOPS_KERNMSG_MAGIC_v2 0x5d005e00  /* Adds the timestamp */
 
@@ -51,6 +57,8 @@ struct mtdoops_hdr {
 
 static struct mtdoops_context {
 	struct kmsg_dumper dump;
+	struct notifier_block reboot_nb;
+	bool reboot_registered;
 
 	int mtd_index;
 	struct work_struct work_erase;
@@ -326,6 +334,34 @@ static void mtdoops_do_dump(struct kmsg_dumper *dumper,
 	}
 }
 
+static int mtdoops_record_reboot(struct notifier_block *nb,
+			       unsigned long event, void *command)
+{
+	struct mtdoops_context *cxt = container_of(nb,
+			struct mtdoops_context, reboot_nb);
+	struct kmsg_dump_iter iter;
+
+	if (event != SYS_RESTART && event != SYS_POWER_OFF && event != SYS_HALT)
+		return NOTIFY_DONE;
+
+	/* This notifier runs in a sleepable context, before device shutdown. */
+	flush_work(&cxt->work_write);
+	flush_work(&cxt->work_erase);
+	pr_notice("orderly reboot event=%lu pid=%d comm=%s\n",
+		  event, task_pid_nr(current), current->comm);
+	dump_stack();
+	if (test_and_set_bit(0, &cxt->oops_buf_busy))
+		return NOTIFY_DONE;
+	kmsg_dump_rewind(&iter);
+	kmsg_dump_get_buffer(&iter, true,
+			     cxt->oops_buf + sizeof(struct mtdoops_hdr),
+			     record_size - sizeof(struct mtdoops_hdr), NULL);
+	clear_bit(0, &cxt->oops_buf_busy);
+	mtdoops_write(cxt, 0);
+	mtd_sync(cxt->mtd);
+	return NOTIFY_DONE;
+}
+
 static void mtdoops_notify_add(struct mtd_info *mtd)
 {
 	struct mtdoops_context *cxt = &oops_cxt;
@@ -377,6 +413,15 @@ static void mtdoops_notify_add(struct mtd_info *mtd)
 	cxt->mtd = mtd;
 	cxt->oops_pages = (int)mtd->size / record_size;
 	find_next_position(cxt);
+	if (record_reboot) {
+		cxt->reboot_nb.notifier_call = mtdoops_record_reboot;
+		cxt->reboot_nb.priority = 255;
+		err = register_reboot_notifier(&cxt->reboot_nb);
+		if (err)
+			pr_warn("could not register reboot recorder: %d\n", err);
+		else
+			cxt->reboot_registered = true;
+	}
 	pr_info("Attached to MTD device %d\n", mtd->index);
 }
 
@@ -386,6 +431,11 @@ static void mtdoops_notify_remove(struct mtd_info *mtd)
 
 	if (mtd->index != cxt->mtd_index || cxt->mtd_index < 0)
 		return;
+
+	if (cxt->reboot_registered) {
+		unregister_reboot_notifier(&cxt->reboot_nb);
+		cxt->reboot_registered = false;
+	}
 
 	if (kmsg_dump_unregister(&cxt->dump) < 0)
 		pr_warn("could not unregister kmsg_dumper\n");

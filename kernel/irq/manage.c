@@ -2944,3 +2944,29 @@ bool irq_check_status_bit(unsigned int irq, unsigned int bitmask)
 	return res;
 }
 EXPORT_SYMBOL_GPL(irq_check_status_bit);
+
+/**
+ * irq_clear_pending_edge - Discard a stale software pending edge
+ * @irq: The Linux IRQ number
+ *
+ * A panel ESD handler may leave a pending edge while its IRQ is disabled
+ * during panel recovery. Clear that edge before re-enabling the IRQ. Level
+ * interrupts are left unchanged. The IRQ must remain disabled by the caller.
+ */
+int irq_clear_pending_edge(unsigned int irq)
+{
+	struct irq_desc *desc;
+	unsigned long flags;
+	int ret = 0;
+
+	desc = irq_get_desc_lock(irq, &flags, 0);
+	if (!desc)
+		return -EINVAL;
+	if (!desc->depth)
+		ret = -EBUSY;
+	else if (!irq_settings_is_level(desc))
+		desc->istate &= ~IRQS_PENDING;
+	irq_put_desc_unlock(desc, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(irq_clear_pending_edge);

@@ -96,6 +96,10 @@ static struct qcom_mpam_msc *slc_capability_check(struct device *dev, struct msc
 		return NULL;
 
 	slc_capability = (struct qcom_slc_capability *)qcom_msc->msc_capability;
+	if (client_idx >= slc_capability->num_clients) {
+		dev_err(dev, "Client ID %d is not configured\n", client_idx);
+		return NULL;
+	}
 	slc_client_cap = &(slc_capability->slc_client_cap[client_idx]);
 
 	if (slc_client_cap->enabled == false) {
@@ -206,11 +210,13 @@ static int slc_get_cache_partition(struct device *dev, void *msc_partid, void *m
 static int slc_get_cache_partition_capability(struct device *dev, void *msc_partid,
 		void *msc_partconfig)
 {
+	struct slc_partid_capability capability = {0};
 	struct qcom_mpam_msc *qcom_msc;
 	struct msc_query *query;
 	struct qcom_slc_capability *qcom_slc_capability;
 	struct slc_partid_capability *slc_partid_capability;
 	struct slc_client_capability *slc_client_cap;
+	int ret, gear_idx;
 
 	query = (struct msc_query *)msc_partid;
 	qcom_msc = slc_capability_check(dev, query);
@@ -223,8 +229,21 @@ static int slc_get_cache_partition_capability(struct device *dev, void *msc_part
 	if (slc_client_cap->enabled == false)
 		return -EINVAL;
 
-	return mpam_msc_slc_get_params(dev, query, sizeof(struct msc_query), slc_partid_capability,
-			sizeof(struct slc_partid_capability), PARAM_GET_CACHE_CAPABILITY_MSC);
+	ret = mpam_msc_slc_get_params(dev, query, sizeof(*query), &capability,
+				      sizeof(capability), PARAM_GET_CACHE_CAPABILITY_MSC);
+	if (ret)
+		return ret;
+
+	if (capability.num_gears > MAX_NUM_GEARS)
+		return -EPROTO;
+
+	for (gear_idx = 0; gear_idx < capability.num_gears; gear_idx++) {
+		if (capability.part_id_gears[gear_idx] >= GEAR_MAX)
+			return -EPROTO;
+	}
+
+	*slc_partid_capability = capability;
+	return 0;
 }
 
 static int mon_idx_lookup(void __iomem *mem, int client_id, int part_id)
@@ -456,7 +475,7 @@ static struct mpam_msc_ops slc_msc_ops = {
 static int slc_client_info_read(struct device *dev, struct device_node *node)
 {
 	int client_idx, partid_idx, ret = -EINVAL;
-	struct msc_query query;
+	struct msc_query query = {0};
 	struct qcom_mpam_msc *qcom_msc;
 	struct slc_client_capability *slc_client_cap;
 	struct qcom_slc_capability *qcom_slc_capability;
@@ -471,12 +490,15 @@ static int slc_client_info_read(struct device *dev, struct device_node *node)
 	query.qcom_msc_id.idx = qcom_msc->qcom_msc_id.idx;
 	for (client_idx = 0; client_idx < qcom_slc_capability->num_clients; client_idx++) {
 		slc_client_cap = &(qcom_slc_capability->slc_client_cap[client_idx]);
+		query.part_id = 0;
 		query.client_id = slc_client_id[client_idx];
 		slc_client_cap->client_info.client_id = slc_client_id[client_idx];
 		ret = of_property_read_string_index(node, "qcom,slc-clients", client_idx,
 							&slc_client_cap->client_name);
+		if (ret)
+			return ret;
 		slc_client_cap->enabled = false;
-		if (slc_client_query(dev, &query, &(slc_client_cap->client_info)))
+		if (slc_client_query(dev, &query, &slc_client_cap->client_info))
 			continue;
 
 		if ((slc_client_cap->client_info.num_part_id == 0) ||
@@ -583,23 +605,27 @@ static int mpam_msc_slc_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret, "qcom,msc-id Node failed!\n");
 
 	platform_set_drvdata(pdev, qcom_msc);
-	if (slc_mpam_start_stop(&pdev->dev, true))
-		return dev_err_probe(&pdev->dev, -EINVAL, "MAPM SCMI failure!\n");
+	ret = slc_mpam_start_stop(&pdev->dev, true);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "MPAM SCMI failure!\n");
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "mon-base");
 	qcom_msc->mon_base = devm_ioremap_resource(&pdev->dev, res);
 
-	if (IS_ERR_OR_NULL(qcom_msc->mon_base))
-		return dev_err_probe(&pdev->dev, PTR_ERR(qcom_msc->mon_base),
-				"ioremap slc mpam_mon_base failed!\n");
+	if (IS_ERR(qcom_msc->mon_base)) {
+		ret = PTR_ERR(qcom_msc->mon_base);
+		goto err_stop;
+	}
 
 	mon_mem = (struct qcom_slc_mon_mem *) qcom_msc->mon_base;
-	if (mon_mem->msc_id != qcom_msc->msc_id)
-		return dev_err_probe(&pdev->dev, -EINVAL, "IMEM Init failure!\n");
+	if (mon_mem->msc_id != qcom_msc->msc_id) {
+		ret = -EINVAL;
+		goto err_stop;
+	}
 
 	ret = attach_mpam_msc(&pdev->dev, qcom_msc, SLC);
 	if (ret)
-		return dev_err_probe(&pdev->dev, ret, "MPAM MSC attach failed!\n");
+		goto err_stop;
 
 	qcom_msc->msc_capability = devm_kzalloc(&pdev->dev, sizeof(struct qcom_slc_capability),
 			GFP_KERNEL);
@@ -609,7 +635,13 @@ static int mpam_msc_slc_probe(struct platform_device *pdev)
 	}
 
 	qcom_slc_capability = (struct qcom_slc_capability *)qcom_msc->msc_capability;
-	qcom_slc_capability->num_clients = of_property_count_strings(node, "qcom,slc-clients");
+	ret = of_property_count_strings(node, "qcom,slc-clients");
+	if (ret <= 0 || ret >= ARRAY_SIZE(slc_client_id)) {
+		if (ret >= 0)
+			ret = -EINVAL;
+		goto err_detach;
+	}
+	qcom_slc_capability->num_clients = ret;
 	qcom_slc_capability->slc_client_cap = devm_kcalloc(&pdev->dev,
 			qcom_slc_capability->num_clients, sizeof(struct  slc_client_capability),
 			GFP_KERNEL);
@@ -633,7 +665,8 @@ static int mpam_msc_slc_probe(struct platform_device *pdev)
 	qcom_slc_capability->slc_mon_configured.capacity_configured = 0;
 
 	qcom_msc->mpam_available = MPAM_AVAILABLE;
-	if (slc_client_info_read(&pdev->dev, node)) {
+	ret = slc_client_info_read(&pdev->dev, node);
+	if (ret) {
 		dev_err(&pdev->dev, "Failed to detect SLC device\n");
 		goto err_detach;
 	}
@@ -643,7 +676,12 @@ static int mpam_msc_slc_probe(struct platform_device *pdev)
 
 err_detach:
 	detach_mpam_msc(&pdev->dev, qcom_msc, SLC);
-	return dev_err_probe(&pdev->dev, PTR_ERR(qcom_msc->mon_base),
+err_stop:
+	qcom_msc->mpam_available = MPAM_UNINITIALIZAED;
+	if (slc_mpam_start_stop(&pdev->dev, false))
+		dev_warn(&pdev->dev, "Failed to stop SLC monitor after probe failure\n");
+	platform_set_drvdata(pdev, NULL);
+	return dev_err_probe(&pdev->dev, ret,
 			"MPAM SLC driver probe failed!\n");
 }
 
@@ -652,6 +690,8 @@ static int mpam_msc_slc_remove(struct platform_device *pdev)
 	struct qcom_mpam_msc *qcom_msc;
 
 	qcom_msc = (struct qcom_mpam_msc *)platform_get_drvdata(pdev);
+	if (!qcom_msc)
+		return 0;
 	qcom_msc->mpam_available = MPAM_AVAILABLE;
 	if (qcom_msc != NULL) {
 		if (slc_mpam_start_stop(&pdev->dev, false))

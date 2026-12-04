@@ -5,25 +5,30 @@
 
 config MI_THERMAL_INTERFACE
 	tristate "xiaomi thermal control interface"
-	depends on THERMAL
+	depends on THERMAL && CPU_FREQ
+	depends on XM_POWER_SUPPLY || !XM_POWER_SUPPLY
+	depends on QCOM_PANEL_EVENT_NOTIFIER || !QCOM_PANEL_EVENT_NOTIFIER
 	default n
 	help
 	  This is xiaomi thermal control interface.
 
 config MI_THERMAL_MULTI_CHARGE
-	tristate "enable multi charge themral interface"
+	bool "enable multi charge thermal interface"
+	depends on MI_THERMAL_INTERFACE && POWER_SUPPLY
 	help
 	  Enable multi charge function in kernel, add two sysfs nodes in
 	  thermal_message.
 
 config MI_THERMAL_ATC_ENABLE
-	tristate "enable atc enable themral interface"
+	bool "enable atc thermal interface"
+	depends on MI_THERMAL_INTERFACE
 	help
 	  Enable atc enable function in kernel, add two sysfs nodes in
 	  thermal_message.
 
 config HAVE_MULTI_SCREEN
 	bool "Have multi screen"
+	depends on MI_THERMAL_INTERFACE && OF && DRM_PANEL
 	default n
 	help
 		Enable register two screen in driver

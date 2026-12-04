@@ -176,9 +176,8 @@ static int ddr_cdev_probe(struct platform_device *pdev)
 		goto err_exit;
 	}
 
-	ddr_cdev->cdev = devm_thermal_of_cooling_device_register(
-					dev, np, cdev_name,
-					ddr_cdev, &ddr_cdev_ops);
+	ddr_cdev->cdev = thermal_of_cooling_device_register(np, cdev_name,
+							    ddr_cdev, &ddr_cdev_ops);
 	if (IS_ERR(ddr_cdev->cdev)) {
 		ret = PTR_ERR(ddr_cdev->cdev);
 		dev_err(dev, "Cdev register failed for %s, ret:%d\n",
@@ -200,6 +199,7 @@ static int ddr_cdev_remove(struct platform_device *pdev)
 	struct ddr_cdev *ddr_cdev =
 		(struct ddr_cdev *)dev_get_drvdata(&pdev->dev);
 
+	thermal_cooling_device_unregister(ddr_cdev->cdev);
 	if (ddr_cdev->icc_path) {
 		icc_set_bw(ddr_cdev->icc_path, 0, ddr_cdev->freq_table[0]);
 		icc_put(ddr_cdev->icc_path);

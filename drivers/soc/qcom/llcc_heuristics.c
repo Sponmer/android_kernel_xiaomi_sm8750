@@ -172,12 +172,16 @@ static int heuristics_scid_probe(struct platform_device *pdev)
 
 	number_of_domains = of_property_count_u32_elems(node, "qcom,freq-threshold-idx");
 	flag = of_property_read_bool(node, "qcom,scid-heuristics-enabled");
+	if (flag && number_of_domains <= 0)
+		return dev_err_probe(&pdev->dev,
+				number_of_domains ?: -EINVAL,
+				"Invalid qcom,freq-threshold-idx!\n");
 
 	if (of_property_match_string(pdev->dev.parent->of_node,
 				"compatible", "qcom,sun-llcc") >= 0) {
-		heuristics_set_param(pdev, flag);
+		ret = heuristics_set_param(pdev, flag);
 	} else {
-		heuristics_set_param_v2(pdev, flag);
+		ret = heuristics_set_param_v2(pdev, flag);
 	}
 
 	return ret;

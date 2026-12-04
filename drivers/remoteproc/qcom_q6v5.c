@@ -20,11 +20,224 @@
 #include <asm/timex.h>
 
 #include "qcom_common.h"
+/* XIAOMI-CHANGE-CRASH (3025407) start: crash history */
+#include <linux/seq_file.h>
+#include <linux/proc_fs.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+/* XIAOMI-CHANGE-CRASH (3025407) end: crash history */
 #include "qcom_q6v5.h"
 #include <trace/events/rproc_qcom.h>
 
 #define Q6V5_LOAD_STATE_MSG_LEN	64
 #define Q6V5_PANIC_DELAY_MS	200
+/* XIAOMI-CHANGE-CRASH (3025407) start: crash history */
+#define MAX_SSR_REASON_LEN	256U
+#define MAX_CRASH_REASON    256
+
+static unsigned int crash_num;
+static unsigned int crash_count;
+static DEFINE_SPINLOCK(crash_history_lock);
+static DEFINE_MUTEX(crash_proc_lock);
+static unsigned int crash_proc_users;
+static char last_modem_sfr_reason[MAX_SSR_REASON_LEN] = "none";
+static struct proc_dir_entry *last_modem_sfr_entry = NULL;
+static char modem_crash_reason[MAX_CRASH_REASON][MAX_SSR_REASON_LEN]={"0"};
+/* modem crash history entry */
+static int last_modem_sfr_proc_show(struct seq_file *m, void *v)
+{
+	char reason[MAX_SSR_REASON_LEN];
+	unsigned long flags;
+
+	spin_lock_irqsave(&crash_history_lock, flags);
+	memcpy(reason, last_modem_sfr_reason, sizeof(reason));
+	spin_unlock_irqrestore(&crash_history_lock, flags);
+	seq_printf(m, "%s\n", reason);
+	return 0;
+}
+
+static int last_modem_sfr_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, last_modem_sfr_proc_show, NULL);
+}
+
+static ssize_t last_modem_sfr_proc_write(struct file *file, const char __user *buffer, size_t count, loff_t *pos)
+{
+	char *data;
+
+	if (count > MAX_SSR_REASON_LEN)
+		return -E2BIG;
+	data = memdup_user_nul(buffer, count);
+	if (IS_ERR(data))
+		return PTR_ERR(data);
+	pr_info("subsystem failure reason: %s\n", data);
+	kfree(data);
+	return count;
+}
+
+static const struct proc_ops last_modem_sfr_file_ops = {
+	.proc_open    = last_modem_sfr_proc_open,
+	.proc_read    = seq_read,
+	.proc_lseek   = seq_lseek,
+	.proc_release = single_release,
+	.proc_write   = last_modem_sfr_proc_write,
+};
+
+/*  modem power feature start ********************/
+struct sleep_stats {
+	u32 stat_type;
+	u32 count;
+	u64 last_entered_at;
+	u64 last_exited_at;
+	u64 accumulated;
+};
+static struct proc_dir_entry *modem_sleep_stats_sfr_entry = NULL;
+static int modem_sleep_stats_proc_show(struct seq_file *m, void *v)
+{
+	struct sleep_stats *stat;
+	u64 accumulated = 0;
+	size_t size;
+
+	stat = qcom_smem_get(1, 605, &size);
+	if (IS_ERR(stat))
+		return PTR_ERR(stat);
+	if (size < sizeof(*stat))
+		return -EINVAL;
+
+	accumulated = stat->accumulated;
+	/*
+	 * If a subsystem is in sleep when reading the sleep stats adjust
+	 * the accumulated sleep duration to show actual sleep time.
+	 */
+	if (stat->last_entered_at > stat->last_exited_at)
+		accumulated += arch_timer_read_counter()
+			       - stat->last_entered_at;
+
+	seq_printf(m, "Count = %u\n", stat->count);
+	seq_printf(m, "Last Entered At = %llu\n", stat->last_entered_at);
+	seq_printf(m, "Last Exited At = %llu\n", stat->last_exited_at);
+	seq_printf(m, "Accumulated Duration = %llu\n", accumulated);
+	return 0;
+}
+
+static int modem_sleep_stats_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, modem_sleep_stats_proc_show, NULL);
+}
+
+static const struct proc_ops modem_sleep_stats_file_ops = {
+	.proc_open    = modem_sleep_stats_proc_open,
+	.proc_read    = seq_read,
+	.proc_lseek   = seq_lseek,
+	.proc_release = single_release,
+};
+
+/*  modem power feature end ********************/
+
+/*  apss power feature start ********************/
+static struct proc_dir_entry *apss_sleep_stats_sfr_entry = NULL;
+static int apss_sleep_stats_proc_show(struct seq_file *m, void *v)
+{
+	struct sleep_stats *stat;
+	u64 accumulated = 0;
+	size_t size;
+
+	stat = qcom_smem_get(QCOM_SMEM_HOST_ANY, 631, &size);
+	if (IS_ERR(stat))
+		return PTR_ERR(stat);
+	if (size < sizeof(*stat))
+		return -EINVAL;
+
+	accumulated = stat->accumulated;
+	/*
+	 * If a subsystem is in sleep when reading the sleep stats adjust
+	 * the accumulated sleep duration to show actual sleep time.
+	 */
+	if (stat->last_entered_at > stat->last_exited_at)
+		accumulated += arch_timer_read_counter()
+			       - stat->last_entered_at;
+
+	seq_printf(m, "Count = %u\n", stat->count);
+	seq_printf(m, "Last Entered At = %llu\n", stat->last_entered_at);
+	seq_printf(m, "Last Exited At = %llu\n", stat->last_exited_at);
+	seq_printf(m, "Accumulated Duration = %llu\n", accumulated);
+	return 0;
+}
+
+static int apss_sleep_stats_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, apss_sleep_stats_proc_show, NULL);
+}
+
+static const struct proc_ops apss_sleep_stats_file_ops = {
+	.proc_open    = apss_sleep_stats_proc_open,
+	.proc_read    = seq_read,
+	.proc_lseek   = seq_lseek,
+	.proc_release = single_release,
+};
+/*  apss power feature end ********************/
+/* XIAOMI-CHANGE-CRASH (3025407) end: crash history */
+
+static void q6v5_record_crash(struct qcom_q6v5 *q6v5, const char *msg, size_t len)
+{
+	char reason[MAX_SSR_REASON_LEN];
+	unsigned long flags;
+	unsigned int i;
+	bool duplicate = false;
+
+	scnprintf(reason, sizeof(reason), "%s: %.*s", dev_name(q6v5->dev),
+		  (int)min_t(size_t, len, MAX_SSR_REASON_LEN - 1), msg);
+	spin_lock_irqsave(&crash_history_lock, flags);
+	if (q6v5->repeat_dump_suppressed) {
+		q6v5->rproc->dump_conf = q6v5->saved_dump_conf;
+		q6v5->repeat_dump_suppressed = false;
+	}
+	if (crash_count >= 10)
+		for (i = 0; i < crash_count; i++)
+			if (!strcmp(modem_crash_reason[i], reason)) {
+				duplicate = true;
+				break;
+			}
+	strscpy(last_modem_sfr_reason, reason, sizeof(last_modem_sfr_reason));
+	strscpy(modem_crash_reason[crash_num], reason, MAX_SSR_REASON_LEN);
+	crash_num = (crash_num + 1) % MAX_CRASH_REASON;
+	crash_count = min(crash_count + 1, (unsigned int)MAX_CRASH_REASON);
+	if (duplicate && q6v5->rproc->dump_conf != RPROC_COREDUMP_DISABLED) {
+		q6v5->saved_dump_conf = q6v5->rproc->dump_conf;
+		q6v5->repeat_dump_suppressed = true;
+		q6v5->rproc->dump_conf = RPROC_COREDUMP_DISABLED;
+	}
+	spin_unlock_irqrestore(&crash_history_lock, flags);
+}
+
+static void q6v5_remove_crash_proc(void *data)
+{
+	mutex_lock(&crash_proc_lock);
+	if (!--crash_proc_users) {
+		proc_remove(last_modem_sfr_entry);
+		proc_remove(modem_sleep_stats_sfr_entry);
+		proc_remove(apss_sleep_stats_sfr_entry);
+		last_modem_sfr_entry = NULL;
+		modem_sleep_stats_sfr_entry = NULL;
+		apss_sleep_stats_sfr_entry = NULL;
+	}
+	mutex_unlock(&crash_proc_lock);
+}
+
+static int q6v5_init_crash_proc(struct device *dev)
+{
+	mutex_lock(&crash_proc_lock);
+	if (!crash_proc_users++) {
+		last_modem_sfr_entry = proc_create("last_mcrash", 0644, NULL,
+					 &last_modem_sfr_file_ops);
+		modem_sleep_stats_sfr_entry = proc_create("modem_sleep_stats", 0444, NULL,
+						&modem_sleep_stats_file_ops);
+		apss_sleep_stats_sfr_entry = proc_create("apss_sleep_stats", 0444, NULL,
+					       &apss_sleep_stats_file_ops);
+	}
+	mutex_unlock(&crash_proc_lock);
+	return devm_add_action_or_reset(dev, q6v5_remove_crash_proc, NULL);
+}
 
 static int q6v5_load_state_toggle(struct qcom_q6v5 *q6v5, bool enable)
 {
@@ -146,6 +359,7 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 
 	/* Sometimes the stop triggers a watchdog rather than a stop-ack */
 	if (!q6v5->running) {
+		dev_info(q6v5->dev, "received wdog irq while q6 is offline\n");
 		complete(&q6v5->stop_done);
 		return IRQ_HANDLED;
 	}
@@ -157,18 +371,30 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 
 	q6v5->crash_seq = q6v5->seq;
 	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
-	if (!IS_ERR(msg) && len > 0 && msg[0])
-		dev_err(q6v5->dev, "watchdog received: %s\n", msg);
-	else
+	if (!IS_ERR(msg) && len > 0 && msg[0]) {
+		dev_err(q6v5->dev, "watchdog received: %.*s\n", (int)min_t(size_t, len, MAX_SSR_REASON_LEN - 1), msg);
+		/* XIAOMI-CHANGE-CRASH (3025407) start: crash history */
+		q6v5_record_crash(q6v5, msg, len);
+	} else {
 		dev_err(q6v5->dev, "watchdog without message\n");
+		pr_err("%s subsystem failure reason: watchdog without message. \n", dev_name(q6v5->dev));
+	}
 
 	if (q6v5->crash_stack) {
 		msg = qcom_smem_get(q6v5->smem_host_id, q6v5->crash_stack, &len);
-		if (!IS_ERR(msg) && len > 0 && msg[0])
-			dev_err(q6v5->dev, "%s\n", msg);
+		if (!IS_ERR(msg) && len > 0 && msg[0]) {
+			dev_err(q6v5->dev, "%.*s\n",
+				(int)min_t(size_t, len, MAX_SSR_REASON_LEN - 1), msg);
+		}
 	}
 
 	q6v5->running = false;
+
+	dev_err(q6v5->dev, "rproc coredump state: %d\n", q6v5->rproc->dump_conf);
+	dev_err(q6v5->dev, "rproc recovery state: %s\n",
+		q6v5->rproc->recovery_disabled ?
+		"disabled and lead to device crash" :
+		"enabled and kick recovery process");
 
 	trace_rproc_qcom_event(dev_name(q6v5->dev), "q6v5_wdog", msg);
 	if (q6v5->ssr_subdev)
@@ -188,8 +414,10 @@ static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 	size_t len;
 	char *msg;
 
-	if (!q6v5->running)
+	if (!q6v5->running) {
+		dev_info(q6v5->dev, "received fatal irq while q6 is offline\n");
 		return IRQ_HANDLED;
+	}
 
 	dev_err(q6v5->dev, "rproc crash at cycle:%llu, recovery state: %s\n",
 		get_cycles(),
@@ -198,21 +426,31 @@ static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 
 	q6v5->crash_seq = q6v5->seq;
 	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
-	if (!IS_ERR(msg) && len > 0 && msg[0])
-		dev_err(q6v5->dev, "fatal error received: %s\n", msg);
-	else
+	if (!IS_ERR(msg) && len > 0 && msg[0]) {
+		dev_err(q6v5->dev, "fatal error received: %.*s\n", (int)min_t(size_t, len, MAX_SSR_REASON_LEN - 1), msg);
+		/* XIAOMI-CHANGE-CRASH (3025407) start: crash history */
+		q6v5_record_crash(q6v5, msg, len);
+	} else {
 		dev_err(q6v5->dev, "fatal error without message\n");
+		pr_err("%s subsystem failure reason: fatal error without message. \n", dev_name(q6v5->dev));
+	}
 
 	if (q6v5->crash_stack) {
 		msg = qcom_smem_get(q6v5->smem_host_id, q6v5->crash_stack, &len);
-		if (!IS_ERR(msg) && len > 0 && msg[0])
-			dev_err(q6v5->dev, "%s\n", msg);
+		if (!IS_ERR(msg) && len > 0 && msg[0]) {
+			dev_err(q6v5->dev, "%.*s\n",
+				(int)min_t(size_t, len, MAX_SSR_REASON_LEN - 1), msg);
+		}
 	}
 
 	q6v5->running = false;
 
-	trace_rproc_qcom_event(dev_name(q6v5->dev), "q6v5_fatal", msg);
+	dev_err(q6v5->dev, "rproc coredump state: %d\n", q6v5->rproc->dump_conf);
+	dev_err(q6v5->dev, "rproc recovery state: %s\n",
+		q6v5->rproc->recovery_disabled ? "disabled and lead to device crash" :
+		"enabled and kick recovery process");
 
+	trace_rproc_qcom_event(dev_name(q6v5->dev), "q6v5_fatal", msg);
 	if (q6v5->ssr_subdev)
 		qcom_notify_early_ssr_clients(q6v5->ssr_subdev);
 
@@ -461,7 +699,7 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 
 	INIT_WORK(&q6v5->crash_handler, qcom_q6v5_crash_handler_work);
 
-	return 0;
+	return q6v5_init_crash_proc(&pdev->dev);
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_init);
 

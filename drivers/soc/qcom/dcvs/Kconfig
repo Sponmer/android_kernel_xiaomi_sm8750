@@ -24,6 +24,7 @@ config QCOM_DCVS_FP
 
 config QCOM_DCVS
 	tristate "QCOM DCVS Driver"
+	depends on MI_DCVS_ARBI || MI_DCVS_ARBI=n
 	select INTERCONNECT
 	default n
 	help
@@ -34,6 +35,7 @@ config QCOM_DCVS
 
 config QCOM_MEMLAT
 	tristate "QCOM Memlat Driver"
+	depends on MI_DCVS_ARBI || MI_DCVS_ARBI=n
 	depends on QCOM_DCVS && QCOM_PMU_LIB
 	default n
 	help

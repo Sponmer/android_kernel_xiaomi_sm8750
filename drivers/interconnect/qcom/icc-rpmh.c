@@ -586,7 +586,6 @@ int qcom_icc_rpmh_remove(struct platform_device *pdev)
 	struct qcom_icc_provider *qp = platform_get_drvdata(pdev);
 
 	qcom_icc_debug_unregister(&qp->provider);
-	clk_bulk_put_all(qp->num_clks, qp->clks);
 
 	icc_provider_deregister(&qp->provider);
 	icc_nodes_remove(&qp->provider);

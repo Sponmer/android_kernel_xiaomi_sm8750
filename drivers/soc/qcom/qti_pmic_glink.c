@@ -18,6 +18,7 @@
 #include <linux/rpmsg.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/srcu.h>
 #include <linux/workqueue.h>
 #include <linux/remoteproc/qcom_rproc.h>
 #include <linux/soc/qcom/pdr.h>
@@ -127,6 +128,7 @@ struct pmic_glink_buf {
 
 static LIST_HEAD(pmic_glink_dev_list);
 static DEFINE_MUTEX(pmic_glink_dev_lock);
+DEFINE_STATIC_SRCU(pmic_glink_clients_srcu);
 
 static void pmic_glink_notify_clients(struct pmic_glink_dev *pgdev,
 					enum pmic_glink_state state)
@@ -370,6 +372,7 @@ EXPORT_SYMBOL(pmic_glink_register_client);
  *
  * This function should be called by a client when it wants to unregister from
  * pmic_glink driver. Messages will not be routed to client after this is done.
+ * It must not be called from a PMIC Glink client callback.
  */
 int pmic_glink_unregister_client(struct pmic_glink_client *client)
 {
@@ -386,6 +389,8 @@ int pmic_glink_unregister_client(struct pmic_glink_client *client)
 	}
 	idr_remove(&client->pgdev->client_idr, client->id);
 	mutex_unlock(&client->pgdev->client_lock);
+	/* RX dispatch may still hold this client after dropping client_lock. */
+	synchronize_srcu(&pmic_glink_clients_srcu);
 
 	pmic_glink_dbg(client->pgdev, "Unregistered client %s\n", client->name);
 	kfree(client->name);
@@ -399,16 +404,18 @@ static void pmic_glink_rx_callback(struct pmic_glink_dev *pgdev,
 {
 	struct pmic_glink_client *client;
 	struct pmic_glink_hdr *hdr;
+	int idx;
 
 	hdr = (struct pmic_glink_hdr *)pbuf->buf;
 
+	idx = srcu_read_lock(&pmic_glink_clients_srcu);
 	mutex_lock(&pgdev->client_lock);
 	client = idr_find(&pgdev->client_idr, hdr->owner);
 	mutex_unlock(&pgdev->client_lock);
 
 	if (!client || !client->msg_cb) {
 		pr_err("No client present for %u\n", hdr->owner);
-		return;
+		goto out;
 	}
 
 	if (pgdev->log_enable) {
@@ -420,6 +427,8 @@ static void pmic_glink_rx_callback(struct pmic_glink_dev *pgdev,
 	}
 
 	client->msg_cb(client->priv, pbuf->buf, pbuf->len);
+out:
+	srcu_read_unlock(&pmic_glink_clients_srcu, idx);
 }
 
 static void pmic_glink_rx_work(struct work_struct *work)

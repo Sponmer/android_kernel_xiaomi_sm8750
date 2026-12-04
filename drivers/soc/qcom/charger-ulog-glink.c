@@ -21,6 +21,10 @@
 #define GET_CHG_ULOG_REQ		0x18
 #define SET_CHG_ULOG_PROP_REQ		0x19
 #define GET_CHG_INIT_ULOG_REQ		0x23
+#define GET_MCA_LOG_REQ			0x52
+#define GET_MCA_REALTIME_LOG_REQ		0x53
+#define MAX_ADSP_LOG_SIZE			7680
+#define MCA_LOG_LINE_SIZE			256
 
 #define LOG_CATEGORY_INIT		(1ULL << 32)
 #define LOG_MIN_TIME_MS			500
@@ -46,6 +50,14 @@ struct get_ulog_resp_msg {
 	u8				buf[MAX_ULOG_SIZE];
 };
 
+/* Xiaomi charging firmware uses these messages on PMIC_LOGS_ADSP_APPS. */
+struct get_adsp_log_msg {
+	struct pmic_glink_hdr hdr;
+	char log_info[MAX_ADSP_LOG_SIZE];
+	u32 cur_pos;
+	u64 cur_time;
+};
+
 struct chg_ulog_glink_dev {
 	struct device			*dev;
 	struct pmic_glink_client	*client;
@@ -55,6 +67,7 @@ struct chg_ulog_glink_dev {
 	struct mutex			lock;
 	struct completion		ack;
 	struct delayed_work		ulog_work;
+	struct work_struct		adsp_dump_log_work;
 	u8				ulog_buf[MAX_ULOG_SIZE];
 	u64				log_category;
 	u32				log_level;
@@ -135,6 +148,59 @@ static void chg_ulog_work(struct work_struct *work)
 					msecs_to_jiffies(cd->log_time_ms));
 }
 
+static void adsp_dump_log_work_func(struct work_struct *work)
+{
+	struct chg_ulog_glink_dev *cd = container_of(work,
+			struct chg_ulog_glink_dev, adsp_dump_log_work);
+	struct get_ulog_req_msg req = { };
+	int ret;
+
+	req.hdr.owner = MSG_OWNER_CHG_ULOG;
+	req.hdr.type = MSG_TYPE_REQ_RESP;
+	req.hdr.opcode = GET_MCA_LOG_REQ;
+	/* OEM log replies are asynchronous, not acknowledgements to ulog_work. */
+	mutex_lock(&cd->lock);
+	ret = pmic_glink_write(cd->client, &req, sizeof(req));
+	mutex_unlock(&cd->lock);
+	if (ret)
+		pr_err("Error requesting MCA firmware log: %d\n", ret);
+}
+
+static void store_adsp_log(struct chg_ulog_glink_dev *cd,
+			   const char *buf, size_t len)
+{
+	size_t count;
+
+	/* Neither firmware message is guaranteed to contain a terminating NUL. */
+	len = strnlen(buf, len);
+	while (len) {
+		const char *end;
+
+		count = min_t(size_t, len, MCA_LOG_LINE_SIZE);
+		end = memchr(buf, '\n', count);
+		if (end)
+			count = end - buf + 1;
+		if (cd->ipc_log)
+			ipc_log_string(cd->ipc_log, "%.*s", (int)count, buf);
+		pr_info("MCA firmware: %.*s\n", (int)count, buf);
+		buf += count;
+		len -= count;
+	}
+}
+
+static void handle_adsp_log(struct chg_ulog_glink_dev *cd,
+			    const void *data, size_t len)
+{
+	const struct get_adsp_log_msg *msg = data;
+
+	if (len != sizeof(*msg) || msg->cur_pos > sizeof(msg->log_info)) {
+		pr_err("Invalid MCA firmware log length: %zu\n", len);
+		return;
+	}
+	pr_info("MCA firmware time=%llu bytes=%u\n", msg->cur_time, msg->cur_pos);
+	store_adsp_log(cd, msg->log_info, msg->cur_pos);
+}
+
 static void ulog_store(struct chg_ulog_glink_dev *cd, void *ipc_ctxt,
 			size_t len)
 {
@@ -182,6 +248,10 @@ static int chg_ulog_callback(void *priv, void *data, size_t len)
 {
 	struct pmic_glink_hdr *hdr = data;
 	struct chg_ulog_glink_dev *cd = priv;
+	size_t log_len;
+
+	if (len < sizeof(*hdr))
+		return -EINVAL;
 
 	pr_debug("owner: %u type: %u opcode: %#x len: %zu\n", hdr->owner,
 		hdr->type, hdr->opcode, len);
@@ -194,6 +264,13 @@ static int chg_ulog_callback(void *priv, void *data, size_t len)
 	case GET_CHG_INIT_ULOG_REQ:
 		handle_ulog_message(cd, data, len);
 		complete(&cd->ack);
+		break;
+	case GET_MCA_LOG_REQ:
+		handle_adsp_log(cd, data, len);
+		break;
+	case GET_MCA_REALTIME_LOG_REQ:
+		log_len = min_t(size_t, len - sizeof(*hdr), MCA_LOG_LINE_SIZE);
+		store_adsp_log(cd, (const char *)data + sizeof(*hdr), log_len);
 		break;
 	default:
 		pr_err("Unknown opcode %u\n", hdr->opcode);
@@ -328,6 +405,15 @@ static int ulog_time_set(void *data, u64 val)
 DEFINE_DEBUGFS_ATTRIBUTE(ulog_time_fops, ulog_time_get, ulog_time_set,
 			"%llu\n");
 
+static int dump_adsp_log_set(void *data, u64 value)
+{
+	struct chg_ulog_glink_dev *cd = data;
+
+	schedule_work(&cd->adsp_dump_log_work);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(dump_adsp_log_fops, NULL, dump_adsp_log_set, "%llu\n");
+
 static int chg_ulog_add_debugfs(struct chg_ulog_glink_dev *cd)
 {
 	struct dentry *dir, *file;
@@ -372,6 +458,12 @@ static int chg_ulog_add_debugfs(struct chg_ulog_glink_dev *cd)
 		pr_err("Failed to create time_ms %d\n", rc);
 		goto out;
 	}
+	file = debugfs_create_file_unsafe("dump_adsp_log", 0200, dir, cd,
+					  &dump_adsp_log_fops);
+	if (IS_ERR(file)) {
+		rc = PTR_ERR(file);
+		goto out;
+	}
 	cd->debugfs_dir = dir;
 
 	return 0;
@@ -393,6 +485,7 @@ static int chg_ulog_probe(struct platform_device *pdev)
 	mutex_init(&cd->lock);
 	init_completion(&cd->ack);
 	INIT_DELAYED_WORK(&cd->ulog_work, chg_ulog_work);
+	INIT_WORK(&cd->adsp_dump_log_work, adsp_dump_log_work_func);
 	cd->log_time_ms = LOG_DEFAULT_TIME_MS;
 	platform_set_drvdata(pdev, cd);
 
@@ -439,6 +532,7 @@ static int chg_ulog_remove(struct platform_device *pdev)
 
 	debugfs_remove_recursive(cd->debugfs_dir);
 	cancel_delayed_work_sync(&cd->ulog_work);
+	cancel_work_sync(&cd->adsp_dump_log_work);
 
 	rc = pmic_glink_unregister_client(cd->client);
 	if (rc < 0)

@@ -45,6 +45,8 @@ struct qcom_q6v5 {
 	unsigned int smem_host_id;
 
 	bool running;
+	bool repeat_dump_suppressed;
+	int saved_dump_conf;
 
 	const char *load_state;
 	void (*handover)(struct qcom_q6v5 *q6v5);

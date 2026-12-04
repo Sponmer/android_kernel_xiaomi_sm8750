@@ -2,7 +2,6 @@
 /*
  * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
-
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
@@ -28,6 +27,13 @@
 #define FSA4480_DELAY_L_SENSE   0x0F
 #define FSA4480_DELAY_L_AGND    0x10
 #define FSA4480_RESET           0x1E
+/* DIO4485 REG */
+#define DIO4485_DEVICE_ID             0x00
+#define DIO4485_FUNCTION_ENABLE       0x12
+#define DIO4485_TIMING_DELAY_SETTING  0x21
+#define DIO4485_POWER_UP_4E           0x4E
+#define DIO4485_POWER_UP_50           0x50
+#define DIO4485_POWER_UP_51           0x51
 
 struct fsa4480_priv {
 	struct regmap *regmap;
@@ -47,7 +53,7 @@ struct fsa4480_reg_val {
 static const struct regmap_config fsa4480_regmap_config = {
 	.reg_bits = 8,
 	.val_bits = 8,
-	.max_register = FSA4480_RESET,
+	.max_register = DIO4485_POWER_UP_51,
 };
 
 static const struct fsa4480_reg_val fsa_reg_i2c_defaults[] = {
@@ -60,6 +66,20 @@ static const struct fsa4480_reg_val fsa_reg_i2c_defaults[] = {
 	{FSA4480_DELAY_L_MIC, 0x00},
 	{FSA4480_DELAY_L_SENSE, 0x00},
 	{FSA4480_DELAY_L_AGND, 0x09},
+	{FSA4480_SWITCH_SETTINGS, 0x98},
+};
+
+static const struct fsa4480_reg_val dio_reg_i2c_defaults[] = {
+	{DIO4485_POWER_UP_4E, 0x8F},
+	{DIO4485_POWER_UP_4E, 0x5A},
+	{DIO4485_POWER_UP_51, 0x90},
+	{DIO4485_POWER_UP_50, 0x45},
+	{FSA4480_DELAY_L_SENSE, 0x00},
+	{FSA4480_DELAY_L_AGND, 0x00},
+	{FSA4480_DELAY_L_MIC, 0x0B},
+	{FSA4480_DELAY_L_R, 0x0F},
+	{DIO4485_TIMING_DELAY_SETTING, 0x0F},
+	{DIO4485_FUNCTION_ENABLE, 0x08},
 	{FSA4480_SWITCH_SETTINGS, 0x98},
 };
 
@@ -79,7 +99,6 @@ static void fsa4480_usbc_update_settings(struct fsa4480_priv *fsa_priv,
 		dev_dbg(fsa_priv->dev, "%s: settings unchanged\n", __func__);
 		return;
 	}
-
 	regmap_write(fsa_priv->regmap, FSA4480_SWITCH_SETTINGS, 0x80);
 	regmap_write(fsa_priv->regmap, FSA4480_SWITCH_CONTROL, switch_control);
 	/* FSA4480 chip hardware requirement */
@@ -299,6 +318,12 @@ int fsa4480_switch_event(struct device_node *node,
 	case FSA_USBC_DISPLAYPORT_DISCONNECTED:
 		fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
 		break;
+	case FSA_USBC_LPD_STATUS_CC1:
+		fsa4480_usbc_update_settings(fsa_priv, 0x19, 0xD9);
+		break;
+	case FSA_USBC_LPD_STATUS_CC2:
+		fsa4480_usbc_update_settings(fsa_priv, 0x78, 0xD9);
+		break;
 	default:
 		break;
 	}
@@ -320,13 +345,30 @@ static void fsa4480_usbc_analog_work_fn(struct work_struct *work)
 	pm_relax(fsa_priv->dev);
 }
 
-static void fsa4480_update_reg_defaults(struct regmap *regmap)
+static int fsa4480_update_reg_defaults(struct regmap *regmap)
 {
-	u8 i;
+	const struct fsa4480_reg_val *defaults;
+	unsigned int fsa_type;
+	size_t count, i;
+	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(fsa_reg_i2c_defaults); i++)
-		regmap_write(regmap, fsa_reg_i2c_defaults[i].reg,
-				   fsa_reg_i2c_defaults[i].val);
+	ret = regmap_read(regmap, DIO4485_DEVICE_ID, &fsa_type);
+	if (ret)
+		return ret;
+	if (fsa_type == 0xF6) {
+		defaults = dio_reg_i2c_defaults;
+		count = ARRAY_SIZE(dio_reg_i2c_defaults);
+	} else {
+		defaults = fsa_reg_i2c_defaults;
+		count = ARRAY_SIZE(fsa_reg_i2c_defaults);
+	}
+
+	for (i = 0; i < count; i++) {
+		ret = regmap_write(regmap, defaults[i].reg, defaults[i].val);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 static int fsa4480_probe(struct i2c_client *i2c)
@@ -353,8 +395,18 @@ static int fsa4480_probe(struct i2c_client *i2c)
 		goto err_data;
 	}
 
-	fsa4480_update_reg_defaults(fsa_priv->regmap);
+	rc = fsa4480_update_reg_defaults(fsa_priv->regmap);
+	if (rc)
+		return dev_err_probe(fsa_priv->dev, rc, "Failed to initialize switch\n");
 	devm_regmap_qti_debugfs_register(fsa_priv->dev, fsa_priv->regmap);
+
+	mutex_init(&fsa_priv->notification_lock);
+	i2c_set_clientdata(i2c, fsa_priv);
+
+	INIT_WORK(&fsa_priv->usbc_analog_work,
+		  fsa4480_usbc_analog_work_fn);
+
+	BLOCKING_INIT_NOTIFIER_HEAD(&fsa_priv->fsa4480_notifier);
 
 	fsa_priv->ucsi_nb.notifier_call = fsa4480_usbc_event_changed;
 	fsa_priv->ucsi_nb.priority = 0;
@@ -365,13 +417,6 @@ static int fsa4480_probe(struct i2c_client *i2c)
 		goto err_data;
 	}
 
-	mutex_init(&fsa_priv->notification_lock);
-	i2c_set_clientdata(i2c, fsa_priv);
-
-	INIT_WORK(&fsa_priv->usbc_analog_work,
-		  fsa4480_usbc_analog_work_fn);
-
-	BLOCKING_INIT_NOTIFIER_HEAD(&fsa_priv->fsa4480_notifier);
 
 	return 0;
 
@@ -388,8 +433,8 @@ static void fsa4480_remove(struct i2c_client *i2c)
 		return;
 
 	unregister_ucsi_glink_notifier(&fsa_priv->ucsi_nb);
-	fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
 	cancel_work_sync(&fsa_priv->usbc_analog_work);
+	fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
 	pm_relax(fsa_priv->dev);
 	mutex_destroy(&fsa_priv->notification_lock);
 	dev_set_drvdata(&i2c->dev, NULL);

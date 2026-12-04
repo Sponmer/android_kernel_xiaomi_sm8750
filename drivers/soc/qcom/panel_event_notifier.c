@@ -7,6 +7,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
+#include <linux/srcu.h>
 #include <linux/soc/qcom/panel_event_notifier.h>
 
 struct panel_event_notifier_entry {
@@ -17,6 +18,7 @@ struct panel_event_notifier_entry {
 };
 
 static DEFINE_MUTEX(panel_event_notifier_entries_lock);
+DEFINE_STATIC_SRCU(panel_event_notifier_srcu);
 static struct panel_event_notifier_entry
 		panel_event_notifier_entries[PANEL_EVENT_NOTIFIER_CLIENT_MAX];
 
@@ -92,6 +94,8 @@ EXPORT_SYMBOL(panel_event_notifier_register);
  * panel_event_notifier_unregister: responsible for unregistering clients.
  *
  * @cookie: cookie used for unregistering client.
+ *
+ * Waits for pending callbacks; must not be called from a panel callback.
  */
 void panel_event_notifier_unregister(void *cookie)
 {
@@ -106,6 +110,7 @@ void panel_event_notifier_unregister(void *cookie)
 	entry->pvt_data = NULL;
 	entry->tag = PANEL_EVENT_NOTIFICATION_NONE;
 	mutex_unlock(&panel_event_notifier_entries_lock);
+	synchronize_srcu(&panel_event_notifier_srcu);
 }
 EXPORT_SYMBOL(panel_event_notifier_unregister);
 
@@ -129,13 +134,14 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
 	struct panel_event_notifier_entry *entry;
 	panel_event_notifier_handler handler = NULL;
 	void *pvt_data;
-	int i;
+	int i, index;
 
-	if (!panel_event_notifier_tag_valid(tag)) {
+	if (!notification || !panel_event_notifier_tag_valid(tag)) {
 		pr_err("Invalid panel notifier tag\n");
 		return;
 	}
 
+	index = srcu_read_lock(&panel_event_notifier_srcu);
 	for (i = 0; i < PANEL_EVENT_NOTIFIER_CLIENT_MAX; i++) {
 		mutex_lock(&panel_event_notifier_entries_lock);
 		entry = &panel_event_notifier_entries[i];
@@ -163,6 +169,7 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
 			handler(tag, notification, pvt_data);
 
 	}
+	srcu_read_unlock(&panel_event_notifier_srcu, index);
 }
 EXPORT_SYMBOL(panel_event_notification_trigger);
 

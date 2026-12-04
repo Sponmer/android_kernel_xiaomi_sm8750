@@ -176,6 +176,8 @@ static void cpu_hot_register_cdev(struct work_struct *work)
 			container_of(work, struct cpu_hot_cdev, reg_work);
 	int ret = 0;
 
+	if (cpu_hot_cdev->cdev)
+		return;
 	cpu_hot_cdev->cdev = thermal_of_cooling_device_register(
 					cpu_hot_cdev->np,
 					cpu_hot_cdev->cdev_name,
@@ -191,6 +193,32 @@ static void cpu_hot_register_cdev(struct work_struct *work)
 	pr_debug("Cooling device [%s] registered.\n", cpu_hot_cdev->cdev_name);
 }
 
+static void cpu_hot_cleanup(void)
+{
+	struct cpu_hot_cdev *cpu_hot_cdev, *next;
+	int ret;
+
+	if (cpu_hp_online) {
+		cpuhp_remove_state_nocalls(cpu_hp_online);
+		cpu_hp_online = 0;
+	}
+	list_for_each_entry(cpu_hot_cdev, &cpu_hot_cdev_list, node) {
+		cancel_work_sync(&cpu_hot_cdev->reg_work);
+		if (cpu_hot_cdev->cdev)
+			thermal_cooling_device_unregister(cpu_hot_cdev->cdev);
+	}
+	list_for_each_entry_safe(cpu_hot_cdev, next, &cpu_hot_cdev_list, node) {
+		cancel_work_sync(&cpu_hot_cdev->exec_work);
+		if (!cpu_hot_cdev->cpu_cur_state) {
+			ret = add_cpu(cpu_hot_cdev->cpu_id);
+			if (ret)
+				pr_err("CPU:%d online error:%d\n", cpu_hot_cdev->cpu_id, ret);
+		}
+		of_node_put(cpu_hot_cdev->np);
+		list_del(&cpu_hot_cdev->node);
+	}
+}
+
 static int cpu_hot_probe(struct platform_device *pdev)
 {
 	int ret = 0, cpu = 0;
@@ -200,19 +228,18 @@ static int cpu_hot_probe(struct platform_device *pdev)
 	struct device_node *np = pdev->dev.of_node;
 	const char *alias;
 
-	INIT_LIST_HEAD(&cpu_hot_cdev_list);
 	for_each_available_child_of_node(np, subsys_np) {
 		cpu_hot_cdev = devm_kzalloc(&pdev->dev,
 				sizeof(*cpu_hot_cdev), GFP_KERNEL);
 		if (!cpu_hot_cdev) {
 			of_node_put(subsys_np);
-			return -ENOMEM;
+			ret = -ENOMEM;
+			goto err_cleanup;
 		}
 		cpu_hot_cdev->cpu_id = -1;
 		cpu_hot_cdev->cpu_hot_state = false;
 		cpu_hot_cdev->cpu_cur_state = true;
 		cpu_hot_cdev->cdev = NULL;
-		cpu_hot_cdev->np = subsys_np;
 
 		dev_phandle = of_parse_phandle(subsys_np, "qcom,cpu", 0);
 		for_each_possible_cpu(cpu) {
@@ -222,6 +249,7 @@ static int cpu_hot_probe(struct platform_device *pdev)
 				break;
 			}
 		}
+		of_node_put(dev_phandle);
 		if (cpu_hot_cdev->cpu_id == -1) {
 			dev_err(&pdev->dev, "Invalid CPU phandle\n");
 			continue;
@@ -234,6 +262,7 @@ static int cpu_hot_probe(struct platform_device *pdev)
 		else
 			strscpy(cpu_hot_cdev->cdev_name, alias,
 					THERMAL_NAME_LENGTH);
+		cpu_hot_cdev->np = of_node_get(subsys_np);
 		INIT_WORK(&cpu_hot_cdev->reg_work,
 				cpu_hot_register_cdev);
 		INIT_WORK(&cpu_hot_cdev->exec_work,
@@ -244,39 +273,19 @@ static int cpu_hot_probe(struct platform_device *pdev)
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "cpu-hotplug/cdev:online",
 				cpu_hot_hp_online, NULL);
 	if (ret < 0)
-		return ret;
+		goto err_cleanup;
 	cpu_hp_online = ret;
 
 	return 0;
+
+err_cleanup:
+	cpu_hot_cleanup();
+	return ret;
 }
 
 static int cpu_hot_remove(struct platform_device *pdev)
 {
-	struct cpu_hot_cdev *cpu_hot_cdev = NULL, *next = NULL;
-	int ret = 0;
-
-	if (cpu_hp_online) {
-		cpuhp_remove_state_nocalls(cpu_hp_online);
-		cpu_hp_online = 0;
-	}
-
-	mutex_lock(&cpu_hot_lock);
-	list_for_each_entry_safe(cpu_hot_cdev, next, &cpu_hot_cdev_list, node) {
-		if (!cpu_hot_cdev->cdev)
-			goto loop_skip;
-		thermal_cooling_device_unregister(cpu_hot_cdev->cdev);
-		if (cpu_hot_cdev->cpu_hot_state) {
-			cpu_hot_cdev->cpu_hot_state = false;
-			ret = add_cpu(cpu_hot_cdev->cpu_id);
-			if (ret)
-				pr_err("CPU:%d online error:%d\n",
-						cpu_hot_cdev->cpu_id, ret);
-		}
-loop_skip:
-		list_del(&cpu_hot_cdev->node);
-	}
-	mutex_unlock(&cpu_hot_lock);
-
+	cpu_hot_cleanup();
 	return 0;
 }
 

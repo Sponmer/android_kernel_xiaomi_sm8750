@@ -14,6 +14,18 @@
 #include <linux/slab.h>
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/ipc_logging.h>
+//MIUI ADD: DCVS ARBI
+#if IS_ENABLED(CONFIG_MI_DCVS_ARBI)
+#include <linux/sched.h>
+#include <linux/sched/rt.h>
+#include <linux/kthread.h>
+#include <uapi/linux/sched/types.h>
+#include <linux/kernel.h>
+#include <linux/string.h>
+#include <linux/ctype.h>
+#include <linux/cpumask.h>
+#endif
+//END DCVS ARBI
 
 #define QMP_DESC_MAGIC			0x0
 #define QMP_DESC_VERSION		0x4
@@ -47,6 +59,17 @@
 #define QMP_NUM_COOLING_RESOURCES	2
 
 static bool qmp_cdev_max_state = 1;
+//MIUI ADD: DCVS ARBI
+#if IS_ENABLED(CONFIG_MI_DCVS_ARBI)
+DECLARE_WAIT_QUEUE_HEAD(mi_wait_queue);
+EXPORT_SYMBOL(mi_wait_queue);
+bool is_ready_send = false;
+EXPORT_SYMBOL(is_ready_send);
+static u32 ib_data;
+static struct task_struct *mi_task;
+static bool is_continue = true;
+#endif
+//END DCVS ARBI
 
 struct qmp_cooling_device {
 	struct thermal_cooling_device *cdev;
@@ -509,7 +532,34 @@ static ssize_t aoss_dbg_write(struct file *file, const char __user *userstr,
 	ret = copy_from_user(buf, userstr, len);
 	if (ret)
 		return -EFAULT;
-
+	//MIUI ADD: DCVS ARBI
+	#if IS_ENABLED(CONFIG_MI_DCVS_ARBI)
+	if (strstr(buf, "ddr")) {
+		int freq_val = -1;
+		char *val_ptr = strstr(buf, "val:");
+		char *end;
+		char tmp;
+		int ret_t = 0;
+		if (val_ptr) {
+			val_ptr += 4;
+			val_ptr = skip_spaces(val_ptr);
+			end = val_ptr;
+                        while (*end >= '0' && *end <= '9') end++;
+                        tmp = *end;
+                        *end = '\0';
+			ret_t = kstrtoint(val_ptr, 10, &freq_val);
+			*end = tmp;
+			if (ret_t < 0) {
+				return ret_t;
+}
+		}
+		if (freq_val == 0)
+			is_continue = true;
+		else if (freq_val > 0)
+			is_continue = false;
+	}
+        #endif
+	//END DCVS ARBI
 	ret = qmp_send(qmp, strim(buf), QMP_MSG_LEN);
 
 	return ret ? ret : len;
@@ -521,11 +571,56 @@ static const struct file_operations aoss_dbg_fops = {
 };
 #endif /* CONFIG_DEBUG_FS */
 
+//MIUI ADD: DCVS ARBI
+#if IS_ENABLED(CONFIG_MI_DCVS_ARBI)
+static int mi_send_thread(void *data)
+{
+	struct qmp *qmp = data;
+	int ret;
+
+	while (!kthread_should_stop()) {
+		ret = wait_event_interruptible(mi_wait_queue,
+			kthread_should_stop() || READ_ONCE(is_ready_send));
+		if (kthread_should_stop())
+			break;
+		if (ret)
+			continue;
+		WRITE_ONCE(is_ready_send, false);
+		if (!READ_ONCE(is_continue))
+			continue;
+		ret = qmp_send(qmp, "{class:ddr, res:capped, val:%u}",
+			       READ_ONCE(ib_data));
+		if (ret)
+			dev_err(qmp->dev, "DCVS arbitration message failed: %d\n", ret);
+	}
+	return 0;
+}
+
+void stat_data(u32 data)
+{
+	WRITE_ONCE(ib_data, data);
+	WRITE_ONCE(is_ready_send, true);
+	wake_up_interruptible(&mi_wait_queue);
+}
+EXPORT_SYMBOL(stat_data);
+
+void qmp_stat(u32 data)
+{
+	stat_data(data / 1000);
+}
+EXPORT_SYMBOL(qmp_stat);
+#endif
+//END DCVS ARBI
+
 static int qmp_probe(struct platform_device *pdev)
 {
 	struct qmp *qmp;
 	int irq;
 	int ret;
+	//MIUI ADD: DCVS ARBI
+	#if IS_ENABLED(CONFIG_MI_DCVS_ARBI)
+        #endif
+	//END DCVS ARBI
 
 	qmp = devm_kzalloc(&pdev->dev, sizeof(*qmp), GFP_KERNEL);
 	if (!qmp)
@@ -575,7 +670,22 @@ static int qmp_probe(struct platform_device *pdev)
 	qmp->debugfs_file = debugfs_create_file("aoss_send_message", 0220, NULL,
 						qmp, &aoss_dbg_fops);
 #endif /* CONFIG_DEBUG_FS */
-
+        //MIUI ADD: DCVS ARBI
+	#if IS_ENABLED(CONFIG_MI_DCVS_ARBI)
+	mi_task = kthread_run(mi_send_thread, qmp, "mi_send_thread");
+        if (IS_ERR(mi_task)) {
+                dev_err(&pdev->dev, "Failed to create mi_task thread\n");
+		ret = PTR_ERR(mi_task);
+		mi_task = NULL;
+#if IS_ENABLED(CONFIG_DEBUG_FS)
+		debugfs_remove(qmp->debugfs_file);
+#endif
+		qmp_cooling_devices_remove(qmp);
+		qmp_qdss_clk_remove(qmp);
+		goto err_close_qmp;
+        }
+        #endif
+	//END DCVS ARBI
 	return 0;
 
 err_close_qmp:
@@ -589,6 +699,12 @@ err_free_mbox:
 static int qmp_remove(struct platform_device *pdev)
 {
 	struct qmp *qmp = platform_get_drvdata(pdev);
+#if IS_ENABLED(CONFIG_MI_DCVS_ARBI)
+	if (mi_task) {
+		kthread_stop(mi_task);
+		mi_task = NULL;
+	}
+#endif
 
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	debugfs_remove(qmp->debugfs_file);

@@ -13,6 +13,14 @@ config SCHED_WALT
 	used to guide task placement as well as task frequency requirements
 	for cpufreq governors.
 
+config MI_CAM_WALT
+	bool "Xiaomi camera CPU cycle calibration"
+	depends on SCHED_WALT != n
+	depends on ARM64 && ARM64_AMU_EXTN
+	help
+	  Allow the mi_cam module to calibrate WALT CPU cycle deltas using
+	  Activity Monitors Unit memory stall counters during camera scenes.
+
 config SCHED_WALT_DEBUG
 	tristate "WALT debug module"
 	depends on SCHED_WALT

@@ -80,9 +80,10 @@ __xhci_sideband_remove_endpoint(struct xhci_sideband *sb, struct xhci_virt_ep *e
 	 * Issue a stop endpoint command when an endpoint is removed.
 	 * The stop ep cmd handler will handle the ring cleanup.
 	 */
-
-	if (!ep || ep->sideband != sb || !sb || !sb->xhci || !ep->vdev)
+	if (!ep || ep->sideband != sb || !sb || !sb->xhci || !ep->vdev) {
+		pr_err("Skipping remove_endpoint: invalid endpoint or sideband\n");
 		return;
+	}
 
 	xhci_stop_endpoint_sync(sb->xhci, ep, 0, GFP_KERNEL);
 
@@ -277,12 +278,17 @@ xhci_sideband_create_interrupter(struct xhci_sideband *sb, int num_seg,
 {
 	int ret = 0;
 
-	if (!sb || !sb->xhci)
+	if (!sb)
 		return -ENODEV;
 
 	mutex_lock(&sb->mutex);
 	if (sb->ir) {
 		ret = -EBUSY;
+		goto out;
+	}
+
+	if (!sb->xhci) {
+		ret = -ENODEV;
 		goto out;
 	}
 

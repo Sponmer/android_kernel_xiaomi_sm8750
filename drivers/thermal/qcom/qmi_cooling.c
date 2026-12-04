@@ -39,6 +39,8 @@ struct qmi_tmd_instance {
 	uint32_t			inst_id;
 	struct list_head		tmd_cdev_list;
 	struct work_struct		svc_arrive_work;
+	bool				stopping;
+	bool				handle_initialized;
 };
 
 static struct qmi_tmd_instance *tmd_instances;
@@ -163,6 +165,11 @@ static int qmi_tmd_send_state_request(struct qmi_cooling_device *qmi_cdev,
 	req.mitigation_level = state;
 
 	mutex_lock(&tmd->mutex);
+	if (tmd->stopping) {
+		ret = -ENODEV;
+		goto qmi_send_exit;
+	}
+
 
 	ret = qmi_txn_init(&tmd->handle, &txn,
 		tmd_set_mitigation_level_resp_msg_v01_ei, &tmd_resp);
@@ -248,9 +255,12 @@ static int qmi_register_cooling_device(struct qmi_cooling_device *qmi_cdev)
 					qmi_cdev,
 					&qmi_device_ops);
 	if (IS_ERR(qmi_cdev->cdev)) {
+		int ret = PTR_ERR(qmi_cdev->cdev);
+
 		pr_err("Cooling register failed for %s, ret:%ld\n",
 			qmi_cdev->cdev_name, PTR_ERR(qmi_cdev->cdev));
-		return PTR_ERR(qmi_cdev->cdev);
+		qmi_cdev->cdev = NULL;
+		return ret;
 	}
 	pr_debug("Cooling register success for %s\n", qmi_cdev->cdev_name);
 
@@ -271,6 +281,11 @@ static int verify_devices_and_register(struct qmi_tmd_instance *tmd)
 		return -ENOMEM;
 
 	mutex_lock(&tmd->mutex);
+	if (tmd->stopping) {
+		ret = -ENODEV;
+		goto reg_exit;
+	}
+
 	ret = qmi_txn_init(&tmd->handle, &txn,
 		tmd_get_mitigation_device_list_resp_msg_v01_ei, tmd_resp);
 	if (ret < 0) {
@@ -413,9 +428,13 @@ static int thermal_qmi_new_server(struct qmi_handle *qmi,
 	struct sockaddr_qrtr sq = {AF_QIPCRTR, service->node, service->port};
 
 	mutex_lock(&tmd->mutex);
+	if (tmd->stopping) {
+		mutex_unlock(&tmd->mutex);
+		return 0;
+	}
 	kernel_connect(qmi->sock, (struct sockaddr *)&sq, sizeof(sq), 0);
-	mutex_unlock(&tmd->mutex);
 	queue_work(system_highpri_wq, &tmd->svc_arrive_work);
+	mutex_unlock(&tmd->mutex);
 
 	return 0;
 }
@@ -428,25 +447,27 @@ static struct qmi_ops thermal_qmi_event_ops = {
 
 static void qmi_tmd_cleanup(void)
 {
-	int idx = 0;
-	struct qmi_tmd_instance *tmd = tmd_instances;
-	struct qmi_cooling_device *qmi_cdev, *c_next;
+	struct qmi_tmd_instance *tmd;
+	struct qmi_cooling_device *cdev, *next;
+	int idx;
 
-	for (; idx < tmd_inst_cnt; idx++) {
-		mutex_lock(&tmd[idx].mutex);
-		list_for_each_entry_safe(qmi_cdev, c_next,
-				&tmd[idx].tmd_cdev_list, qmi_node) {
-			qmi_cdev->connection_active = false;
-			if (qmi_cdev->cdev)
-				thermal_cooling_device_unregister(
-					qmi_cdev->cdev);
+	for (idx = 0; idx < tmd_inst_cnt; idx++) {
+		tmd = &tmd_instances[idx];
+		mutex_lock(&tmd->mutex);
+		tmd->stopping = true;
+		mutex_unlock(&tmd->mutex);
+		cancel_work_sync(&tmd->svc_arrive_work);
+		if (tmd->handle_initialized)
+			qmi_handle_release(&tmd->handle);
 
-			list_del(&qmi_cdev->qmi_node);
+		list_for_each_entry_safe(cdev, next, &tmd->tmd_cdev_list, qmi_node) {
+			if (cdev->cdev)
+				thermal_cooling_device_unregister(cdev->cdev);
+			list_del(&cdev->qmi_node);
 		}
-		qmi_handle_release(&tmd[idx].handle);
-
-		mutex_unlock(&tmd[idx].mutex);
 	}
+	tmd_inst_cnt = 0;
+	tmd_instances = NULL;
 }
 
 static int of_get_qmi_tmd_platform_data(struct device *dev)
@@ -499,16 +520,15 @@ static int of_get_qmi_tmd_platform_data(struct device *dev)
 			strscpy(qmi_cdev->cdev_name, cdev_np->name,
 				QMI_TMD_MITIGATION_DEV_ID_LENGTH_MAX_V01);
 
-			if (!of_property_read_string(cdev_np,
-					"qcom,qmi-dev-name",
-					&qmi_name)) {
-				strscpy(qmi_cdev->qmi_name, qmi_name,
-				   QMI_TMD_MITIGATION_DEV_ID_LENGTH_MAX_V01);
-			} else {
+			ret = of_property_read_string(cdev_np, "qcom,qmi-dev-name",
+						      &qmi_name);
+			if (ret) {
 				dev_err(dev, "Fail to parse dev name for %s\n",
 					cdev_np->name);
-				break;
+				goto data_error;
 			}
+			strscpy(qmi_cdev->qmi_name, qmi_name,
+				QMI_TMD_MITIGATION_DEV_ID_LENGTH_MAX_V01);
 			/* Check for supported qmi dev*/
 			for (i = 0; i < ARRAY_SIZE(device_clients); i++) {
 				if (strcmp(device_clients[i],
@@ -519,7 +539,8 @@ static int of_get_qmi_tmd_platform_data(struct device *dev)
 			if (i >= ARRAY_SIZE(device_clients)) {
 				dev_err(dev, "Not supported dev name for %s\n",
 					cdev_np->name);
-				break;
+				ret = -EINVAL;
+				goto data_error;
 			}
 			qmi_cdev->tmd = &tmd[idx];
 			qmi_cdev->np = cdev_np;
@@ -528,7 +549,6 @@ static int of_get_qmi_tmd_platform_data(struct device *dev)
 		}
 		idx++;
 	}
-	of_node_put(np);
 	tmd_instances = tmd;
 	tmd_inst_cnt = subsys_cnt;
 
@@ -537,7 +557,6 @@ data_error:
 	of_node_put(cdev_np);
 data_subsys_error:
 	of_node_put(subsys_np);
-	of_node_put(np);
 
 	return ret;
 }
@@ -568,9 +587,9 @@ static int qmi_device_probe(struct platform_device *pdev)
 		if (ret < 0) {
 			dev_err(dev, "QMI[0x%x] handle init failed. err:%d\n",
 					tmd->inst_id, ret);
-			tmd_inst_cnt = idx;
 			goto probe_err;
 		}
+		tmd->handle_initialized = true;
 		ret = qmi_add_lookup(&tmd->handle, TMD_SERVICE_ID_V01,
 					TMD_SERVICE_VERS_V01,
 					tmd->inst_id);
