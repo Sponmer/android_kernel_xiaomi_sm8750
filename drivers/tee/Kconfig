@@ -13,6 +13,7 @@ menuconfig TEE
 
 if TEE
 
+source "drivers/tee/mitee/Kconfig"
 source "drivers/tee/optee/Kconfig"
 source "drivers/tee/amdtee/Kconfig"
 
