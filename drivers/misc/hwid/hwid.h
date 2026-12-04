@@ -11,12 +11,19 @@
 #include <linux/types.h>
 
 #define HARDWARE_PROJECT_UNKNOWN    0
-#define HARDWARE_PROJECT_O1   4 //xuanyuan
-#define HARDWARE_PROJECT_O10U 7 //onyx
-#define HARDWARE_PROJECT_O2   1 //haotian
-#define HARDWARE_PROJECT_O3   2 //dada
-#define HARDWARE_PROJECT_O8   5 //bixi
-#define HARDWARE_PROJECT_O9   8 //luming
+#define HARDWARE_PROJECT_O2         1  // haotian
+#define HARDWARE_PROJECT_O3         2  // dada
+#define HARDWARE_PROJECT_O11        3  // miro
+#define HARDWARE_PROJECT_O1         4  // xuanyuan
+#define HARDWARE_PROJECT_O8         5  // bixi
+#define HARDWARE_PROJECT_O1S        6  // nirvana
+#define HARDWARE_PROJECT_O10U       7  // onyx
+#define HARDWARE_PROJECT_O9         8  // luming
+#define HARDWARE_PROJECT_O81        9  // piano
+#define HARDWARE_PROJECT_P82        10 // yupei
+#define HARDWARE_PROJECT_P11        11 // annibale
+#define HARDWARE_PROJECT_P11A       12 // warsaw
+#define HARDWARE_PROJECT_P12        13 // darwin
 
 typedef enum {
 	CountryCN = 0x00,

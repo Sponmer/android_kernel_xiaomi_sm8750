@@ -35,9 +35,30 @@ static uint project_adc;
 module_param(project_adc, uint, 0444);
 MODULE_PARM_DESC(project_adc, "xiaomi adc value of project resistance");
 
+static const char * const sm8750_project_names[] = {
+	[HARDWARE_PROJECT_UNKNOWN] = "unknown",
+	[HARDWARE_PROJECT_O2]      = "haotian",
+	[HARDWARE_PROJECT_O3]      = "dada",
+	[HARDWARE_PROJECT_O11]     = "miro",
+	[HARDWARE_PROJECT_O1]      = "xuanyuan",
+	[HARDWARE_PROJECT_O8]      = "bixi",
+	[HARDWARE_PROJECT_O1S]     = "nirvana",
+	[HARDWARE_PROJECT_O10U]    = "onyx",
+	[HARDWARE_PROJECT_O9]      = "luming",
+	[HARDWARE_PROJECT_O81]     = "piano",
+	[HARDWARE_PROJECT_P82]     = "yupei",
+	[HARDWARE_PROJECT_P11]     = "annibale",
+	[HARDWARE_PROJECT_P11A]    = "warsaw",
+	[HARDWARE_PROJECT_P12]     = "darwin",
+};
+
 const char *product_name_get(void)
 {
-	return project_name;
+	if (project_name[0] != '\0')
+		return project_name;
+	if (project < ARRAY_SIZE(sm8750_project_names) && sm8750_project_names[project])
+		return sm8750_project_names[project];
+	return "unknown";
 }
 EXPORT_SYMBOL(product_name_get);
 
