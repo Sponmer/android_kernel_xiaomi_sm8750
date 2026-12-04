@@ -30,6 +30,7 @@ qcom_tsens.ko
 qcom_dma_heaps.ko
 qcom_iommu_util.ko
 qcom-reboot-reason.ko
+cs_dsp.ko
 qcom-scm.ko
 clk-dummy.ko
 cmd-db.ko

@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+MSM_ARCH=sun
+MSM_TARGET=haotian
+VENDOR_DEFCONFIG_FRAGMENT=vendor/xiaomi_sm8750_common.config
