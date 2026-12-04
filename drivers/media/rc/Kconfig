@@ -365,11 +365,14 @@ config IR_SERIAL_TRANSMITTER
 	   Serial Port Transmitter support
 
 config IR_SPI
-	tristate "SPI connected IR LED"
+	tristate "SPI infrared transmitter with Xiaomi and LIRC interfaces"
 	depends on SPI && LIRC
 	depends on OF
 	help
-	  Say Y if you want to use an IR LED connected through SPI bus.
+	  Enable the /dev/ir_spi interface used by Xiaomi infrared HALs.
+	  The HAL prepares the SPI waveform transmitted by this driver.
+	  Also provide a standard rc-core /dev/lircX transmitter. Either
+	  interface can transmit without selecting a particular HAL service.
 
 	  To compile this driver as a module, choose M here: the module will be
 	  called ir-spi.
