@@ -1134,7 +1134,8 @@ static void smart_charge_handle_bypass_chg(struct smart_charge_info *info)
 		goto report;
 
 	soc = strategy_class_fg_ops_get_soc();
-	if (soc < info->bypass_entry_soc || soc > info->bypass_exit_soc) {
+	if (soc < info->bypass_entry_soc ||
+	    (info->bypass_exit_soc && soc > info->bypass_exit_soc)) {
 		mca_log_err("for_bypass soc not in range, quit bypass mode\n");
 		state = 0;
 		goto report;
@@ -2129,6 +2130,21 @@ static void smart_charge_basp_destroy(struct smart_charge_info *info)
 	put_device(&basp->dev);
 }
 
+static int smart_charge_parse_csd2_dt(struct smart_charge_info *info,
+				      struct device_node *node)
+{
+	info->support_csd_2p0 = 0;
+	if (!of_find_property(node, "support_csd_2p0", NULL))
+		return 0;
+
+	if (of_property_count_u32_elems(node, "support_csd_2p0") != 1)
+		return -EINVAL;
+
+	/* Record the setting without enabling an unimplemented CSD 2.0 policy. */
+	return of_property_read_u32(node, "support_csd_2p0",
+				    &info->support_csd_2p0);
+}
+
 static int smart_charge_parse_dt(struct smart_charge_info *info)
 {
 	struct device_node *node = info->dev->of_node;
@@ -2141,6 +2157,10 @@ static int smart_charge_parse_dt(struct smart_charge_info *info)
 	mca_parse_dts_u32(node, "enable_fv_dec_by_cc",
 			  &info->enable_fv_dec_by_cc, 0);
 	mca_parse_dts_u32(node, "support_csd", &info->support_csd, 0);
+	ret = smart_charge_parse_csd2_dt(info, node);
+	if (ret)
+		return ret;
+	dev_dbg(info->dev, "CSD 2.0 DT metadata: %u\n", info->support_csd_2p0);
 	info->support_batt_safe_lvl =
 		of_property_read_bool(node, "support_batt_safe_lvl");
 	info->support_sensechg_v2 =
@@ -2183,6 +2203,7 @@ static int smart_charge_parse_dt(struct smart_charge_info *info)
 
 		mca_parse_dts_u32(node, "smart_bypass_entry_soc",
 				  &info->bypass_entry_soc, 0);
+		/* Stock DT has no upper SOC limit; zero leaves it unset. */
 		mca_parse_dts_u32(node, "smart_bypass_exit_soc",
 				  &info->bypass_exit_soc, 0);
 

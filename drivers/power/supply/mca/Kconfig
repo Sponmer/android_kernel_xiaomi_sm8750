@@ -1,5 +1,6 @@
 config XM_POWER_SUPPLY
 	tristate "Xiaomi MCA power supply framework"
+	depends on MI_HARDWARE_ID && I2C
 	help
 	  Xiaomi Multi Charge Architecture (MCA) power-supply framework.
 
@@ -19,20 +20,26 @@ config MCA_EXTERNAL_FG
 config MCA_EXTERNAL_CP
 	tristate "MCA external charge pump IC support"
 
-config MCA_EXTERNAL_CP_SC8541
-	tristate "MCA SC8541 charge pump IC support"
-
 config MCA_EXTERNAL_WIRELESS
 	tristate "MCA external wireless charging IC support"
 
-config MCA_EXTERNAL_WIRELESS_SC96281
-	tristate "MCA SC96281 wireless charging IC support"
+config MCA_WIRELESS_SC96231_TX
+	tristate "Southchip SC96231 wireless TX charger IC support"
+	depends on MCA_EXTERNAL_WIRELESS
 
-config MCA_EXTERNAL_LOADSWITCH
-	tristate "MCA external load switch IC support"
+config MCA_EXTERNAL_WIRELESS_SC96281
+	tristate "Southchip SC96281 wireless charger IC support"
+	depends on XM_POWER_SUPPLY && I2C
+	default n
+	help
+	  Say Y or M here to enable Southchip SC96281 wireless charger IC driver.
 
 config MCA_EXTERNAL_BOOST
 	tristate "MCA external boost IC support"
+
+config MCA_LOADSW_SC7601
+	tristate "Southchip SC7601 load switch IC support"
+	depends on XM_POWER_SUPPLY && I2C
 
 # Qualcomm platform glue
 config MCA_QCOM_SUBPMIC
@@ -40,15 +47,18 @@ config MCA_QCOM_SUBPMIC
 
 config MCA_QCOM_ADSP
 	tristate "MCA Qualcomm ADSP glink support"
+	depends on QTI_PMIC_GLINK
 
 config MCA_QCOM_SYSFS
 	tristate "MCA Qualcomm sysfs support"
 
 config MCA_QCOM_SMEM
 	tristate "MCA Qualcomm shared memory support"
+	depends on QCOM_SMEM
 
 config MCA_QCOM_PANEL
 	tristate "MCA Qualcomm panel notifier support"
+	depends on QCOM_PANEL_EVENT_NOTIFIER
 
 # Shared memory
 config CHARGER_PARTITION
@@ -60,8 +70,18 @@ config CHARGER_PARTITION
 	  unconditionally by the business/strategy layers; keep enabled with
 	  the framework.
 
-# Test
-config MCA_UT_TEST
-	tristate "MCA unit test module"
+config MCA_CP_SC8541
+	tristate "Southchip SC8541 charge pump IC driver"
+	default n
+	help
+	  Say Y or M here to enable Southchip SC8541 charge pump IC driver
+	  for Xiaomi MCA charging framework.
+
+config MCA_PWM_FAN
+	tristate "Xiaomi MCA PWM fan controller driver"
+	depends on PWM && REGULATOR
+	default n
+	help
+	  Say Y or M here to enable Xiaomi MCA PWM fan controller driver.
 
 endif # XM_POWER_SUPPLY

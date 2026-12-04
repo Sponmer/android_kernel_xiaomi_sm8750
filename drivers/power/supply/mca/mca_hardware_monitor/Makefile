@@ -6,4 +6,5 @@ obj-$(CONFIG_XM_POWER_SUPPLY)	+= mca_lpd_detect.o
 obj-$(CONFIG_XM_POWER_SUPPLY)	+= mca_path_control.o
 obj-$(CONFIG_XM_POWER_SUPPLY)	+= mca_bmd.o
 obj-$(CONFIG_XM_POWER_SUPPLY)	+= mca_connector_antiburn.o
+obj-$(CONFIG_MCA_PWM_FAN)	+= mca_pwm_fan.o
 

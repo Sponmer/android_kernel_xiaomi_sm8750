@@ -126,6 +126,14 @@ struct mca_wireless_rev_proc_data {
 
 struct mca_wireless_revchg {
 	struct device *dev;
+	/* Serializes delayed-work publication against teardown. */
+	spinlock_t work_lock;
+	bool stopping;
+	bool wakeup_enabled;
+	bool notifier_registered;
+	bool strategy_registered;
+	bool sysfs_registered;
+	bool published;
 	struct mca_votable *usbin_rev_disable_voter;
 
 	//notifier

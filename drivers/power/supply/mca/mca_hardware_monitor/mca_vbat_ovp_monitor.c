@@ -343,13 +343,23 @@ static int mca_vbat_ovp_mon_probe(struct platform_device *pdev)
 			  mca_vbat_ovp_monitor_workfunc);
 	schedule_delayed_work(&info->monitor_vbat_ovp_work,
 			      msecs_to_jiffies(NORMAL_HEARTBEAT_TIMER_MS));
-	vbat_ovp_mon_sysfs_create_group(info->dev);
+	ret = vbat_ovp_mon_sysfs_create_group(info->dev);
+	if (ret) {
+		cancel_delayed_work_sync(&info->monitor_vbat_ovp_work);
+		return ret;
+	}
 	mca_log_err("%s success\n", __func__);
 	return 0;
 }
 
 static int mca_vbat_ovp_mon_remove(struct platform_device *pdev)
 {
+	struct mca_vbat_ovp_mon_dev *info = platform_get_drvdata(pdev);
+
+	mca_sysfs_remove_link_group(SYSFS_DEV_5, "vbat_ovp", info->dev,
+				    &vbat_ovp_sysfs_attr_group);
+	cancel_delayed_work_sync(&info->monitor_vbat_ovp_work);
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

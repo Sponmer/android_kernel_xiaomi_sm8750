@@ -21,6 +21,7 @@
 #include <linux/reboot.h>
 #include <linux/ktime.h>
 #include <linux/stddef.h>
+#include <linux/math64.h>
 #include <mca/platform/platform_fg_ic_ops.h>
 #include <mca/strategy/strategy_fg_class.h>
 #include <mca/protocol/protocol_class.h>
@@ -33,9 +34,12 @@
 #include <mca/common/mca_event.h>
 #include <mca/common/mca_log.h>
 #include <mca/common/mca_voter.h>
+#include <mca/common/mca_workqueue.h>
 #include <mca/common/mca_sysfs.h>
 #include <mca/common/mca_charge_interface.h>
 #include "inc/mca_quick_charger.h"
+#include "../../mca_common/mca_charge_if_lifecycle.h"
+#include "../../mca_common/mca_voter_lifecycle.h"
 #include <mca/smartchg/smart_chg_class.h>
 #include <mca/common/mca_charge_mievent.h>
 #include <mca/platform/platform_buckchg_class.h>
@@ -64,6 +68,29 @@
 static void
 strategy_quickchg_map_ibus_to_fsw(struct mca_quick_charge_info *info,
 				  int *fsw_target);
+enum charging_work_queue {
+	WORK_SYSTEM,
+	WORK_MCA,
+	WORK_MCA_MOD,
+};
+
+static bool qc_queue(struct mca_quick_charge_info *info, struct delayed_work *work,
+		     unsigned long delay, enum charging_work_queue queue)
+{
+	unsigned long flags;
+	bool queued = false;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	if (!info->stopping) {
+		if (queue == WORK_MCA)
+			queued = mca_queue_delayed_work(work, delay);
+		else
+			queued = schedule_delayed_work(work, delay);
+	}
+	spin_unlock_irqrestore(&info->work_lock, flags);
+	return queued;
+}
+
 static int strategy_quickchg_update_cp_fsw(struct mca_quick_charge_info *info,
 					   int fsw_target);
 static void
@@ -270,7 +297,7 @@ static bool mca_qc_check_if_goto_taper(struct mca_quick_charge_info *info)
 #define PPS_TAPER_TEMP_THR 34
 #define PPS_TAPER_TEMP_OFFSET_THR 32
 
-static bool mca_check_if_goto_hw_taper(struct mca_quick_charge_info *info)
+static bool mca_check_if_goto_hw_taper_baa_locked(struct mca_quick_charge_info *info)
 {
 	int vbat_now_mv, ibat_now_ma;
 	int volt_para_size =
@@ -325,6 +352,19 @@ static bool mca_check_if_goto_hw_taper(struct mca_quick_charge_info *info)
 	}
 
 	return false;
+}
+
+static bool mca_check_if_goto_hw_taper(struct mca_quick_charge_info *info)
+{
+	bool locked;
+	bool result;
+
+	if (!info)
+		return mca_check_if_goto_hw_taper_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_check_if_goto_hw_taper_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 #define PDO_9V_VOLATGE 9000
@@ -471,6 +511,7 @@ static void mca_quick_charge_stop_charging(struct mca_quick_charge_info *info)
 	info->proc_data.ibus_queue.count = 0;
 	info->proc_data.ibus_queue.sum = 0;
 	info->proc_data.ibus_queue.avg = 0;
+	memset(&info->proc_data.ibat_queue, 0, sizeof(info->proc_data.ibat_queue));
 	info->check_vbat_ov = false;
 	info->proc_data.stop_charging = false;
 	info->proc_data.dual_cp_count = 0;
@@ -825,6 +866,8 @@ mca_quick_charge_update_work_mode_para(struct mca_quick_charge_info *info)
 		info->proc_data.single_curr =
 			info->div_single_curr[CHG_MODE_DIV1];
 		info->proc_data.max_curr = info->div_max_curr[CHG_MODE_DIV1];
+		info->proc_data.non_mi_pps_curr =
+			info->non_mi_pps_max_curr[CHG_MODE_DIV1];
 		info->proc_data.delta_ibat =
 			info->div_delta_ibat[CHG_MODE_DIV1];
 		info->proc_data.multi_ibus_th =
@@ -850,6 +893,8 @@ mca_quick_charge_update_work_mode_para(struct mca_quick_charge_info *info)
 		info->proc_data.single_curr =
 			info->div_single_curr[CHG_MODE_DIV2];
 		info->proc_data.max_curr = info->div_max_curr[CHG_MODE_DIV2];
+		info->proc_data.non_mi_pps_curr =
+			info->non_mi_pps_max_curr[CHG_MODE_DIV2];
 		info->proc_data.delta_ibat =
 			info->div_delta_ibat[CHG_MODE_DIV2];
 		info->proc_data.multi_ibus_th =
@@ -875,6 +920,8 @@ mca_quick_charge_update_work_mode_para(struct mca_quick_charge_info *info)
 		info->proc_data.single_curr =
 			info->div_single_curr[CHG_MODE_DIV4];
 		info->proc_data.max_curr = info->div_max_curr[CHG_MODE_DIV4];
+		info->proc_data.non_mi_pps_curr =
+			info->non_mi_pps_max_curr[CHG_MODE_DIV4];
 		info->proc_data.delta_ibat =
 			info->div_delta_ibat[CHG_MODE_DIV4];
 		info->proc_data.multi_ibus_th =
@@ -902,7 +949,7 @@ mca_quick_charge_update_work_mode_para(struct mca_quick_charge_info *info)
 }
 
 static int
-mca_get_cpmode_unrelated_fcc(struct mca_quick_charge_info *info)
+mca_get_cpmode_unrelated_fcc_baa_locked(struct mca_quick_charge_info *info)
 {
 	struct mca_quick_charge_process_data *proc_data = &info->proc_data;
 	int cur_stage = proc_data->cur_stage[FG_IC_MASTER];
@@ -940,7 +987,21 @@ mca_get_cpmode_unrelated_fcc(struct mca_quick_charge_info *info)
 	return fcc;
 }
 
-static void mca_cp_check_initial_mode(struct mca_quick_charge_info *info)
+static int
+mca_get_cpmode_unrelated_fcc(struct mca_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_get_cpmode_unrelated_fcc_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_get_cpmode_unrelated_fcc_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
+static void mca_cp_check_initial_mode_baa_locked(struct mca_quick_charge_info *info)
 {
 	struct mca_quick_charge_process_data *proc_data = &info->proc_data;
 	int cur_stage = proc_data->cur_stage[FG_IC_MASTER];
@@ -1000,11 +1061,24 @@ static void mca_cp_check_initial_mode(struct mca_quick_charge_info *info)
 	}
 }
 
+static void mca_cp_check_initial_mode(struct mca_quick_charge_info *info)
+{
+	bool locked;
+
+	if (!info)
+		mca_cp_check_initial_mode_baa_locked(info);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	mca_cp_check_initial_mode_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+}
+
 #define OVER_CURRENT_COUNT 3
 #define BELOW_CURRENT_COUNT 3
 #define BASE_FCC_MA_HYS 100
 #define BASE_BELOW_FCC_MA_HYS 500
-static int mca_quick_get_parallel_volt_para(struct mca_quick_charge_info *info,
+static int mca_quick_get_parallel_volt_para_baa_locked(struct mca_quick_charge_info *info,
 					    int fg_index, bool init)
 {
 	struct mca_quick_charge_process_data *proc_data = &info->proc_data;
@@ -1112,6 +1186,20 @@ static int mca_quick_get_parallel_volt_para(struct mca_quick_charge_info *info,
 	return -1;
 }
 
+static int mca_quick_get_parallel_volt_para(struct mca_quick_charge_info *info,
+					    int fg_index, bool init)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_get_parallel_volt_para_baa_locked(info, fg_index, init);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_get_parallel_volt_para_baa_locked(info, fg_index, init);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
 static int
 mca_quick_charge_select_parallel_volt_para(struct mca_quick_charge_info *info)
 {
@@ -1136,7 +1224,7 @@ static int mca_quick_charge_parallel_judge_temp(struct mca_quick_charge_info *in
 }
 
 static int
-mca_quick_charger_get_base_limit_cur(struct mca_quick_charge_info *info,
+mca_quick_charger_get_base_limit_cur_baa_locked(struct mca_quick_charge_info *info,
 				     int cur_max)
 {
 	struct mca_quick_charge_process_data *proc_data = &(info->proc_data);
@@ -1172,7 +1260,22 @@ mca_quick_charger_get_base_limit_cur(struct mca_quick_charge_info *info,
 	return final_curr;
 }
 
-static int mca_quick_charger_set_flip_cur(struct mca_quick_charge_info *info)
+static int
+mca_quick_charger_get_base_limit_cur(struct mca_quick_charge_info *info,
+				     int cur_max)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charger_get_base_limit_cur_baa_locked(info, cur_max);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charger_get_base_limit_cur_baa_locked(info, cur_max);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
+static int mca_quick_charger_set_flip_cur_baa_locked(struct mca_quick_charge_info *info)
 {
 	struct mca_quick_charge_process_data *proc_data = &(info->proc_data);
 	int cur_stage = proc_data->parall_cur_stage[FG_IC_FLIP];
@@ -1193,7 +1296,20 @@ static int mca_quick_charger_set_flip_cur(struct mca_quick_charge_info *info)
 	return 0;
 }
 
-static int mca_quick_charge_can_tbat_do_charge(
+static int mca_quick_charger_set_flip_cur(struct mca_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charger_set_flip_cur_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charger_set_flip_cur_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
+static int mca_quick_charge_can_tbat_do_charge_baa_locked(
 	unsigned int role, struct mca_quick_charge_info *info, bool init)
 {
 	struct mca_quick_charge_batt_para_info *batt_para =
@@ -1290,7 +1406,7 @@ static int mca_quick_charge_can_tbat_do_charge(
 	info->proc_data.temp_max_cur[role] = temp_para->max_current;
 	if ((info->proc_data.adp_type == XM_CHARGER_TYPE_PPS) &&
 	    batt_para->temp_info[i].volt_ffc_info.volt_para_size &&
-	    !info->force_normal_volt_para) {
+	    !info->force_normal_volt_para && !info->switch_normal) {
 		mca_log_info("select ffc volt para\n");
 		info->proc_data.ffc_flag = 1;
 		info->proc_data.temp_max_fv[role] = temp_para->ffc_max_fv;
@@ -1328,6 +1444,20 @@ static int mca_quick_charge_can_tbat_do_charge(
 		     temp_para->max_current, info->proc_data.temp_max_fv[role]);
 
 	return 0;
+}
+
+static int mca_quick_charge_can_tbat_do_charge(
+	unsigned int role, struct mca_quick_charge_info *info, bool init)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charge_can_tbat_do_charge_baa_locked(role, info, init);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charge_can_tbat_do_charge_baa_locked(role, info, init);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 static int mca_quick_charge_judge_soc(struct mca_quick_charge_info *info)
@@ -1815,7 +1945,7 @@ mca_quick_charge_jump_stage(int stage,
 	return stage;
 }
 
-static void mca_quick_charge_select_stage(struct mca_quick_charge_info *info)
+static void mca_quick_charge_select_stage_baa_locked(struct mca_quick_charge_info *info)
 {
 	int i = 0;
 	int j, k;
@@ -1952,6 +2082,67 @@ static void mca_quick_charge_select_stage(struct mca_quick_charge_info *info)
 	}
 }
 
+static void mca_quick_charge_select_stage(struct mca_quick_charge_info *info)
+{
+	bool locked;
+
+	if (!info)
+		mca_quick_charge_select_stage_baa_locked(info);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	mca_quick_charge_select_stage_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+}
+
+/* Stock .text+0xbc10: each cycle value is an exclusive upper bound. */
+static bool mca_quick_charge_cp_margin_ok(struct mca_quick_charge_info *info,
+					int cycles, int margin, int soc)
+{
+	int i;
+
+	for (i = 0; i < info->enable_cp_para_size; i++) {
+		if (cycles < info->enable_cp_para[i].cyclecount)
+			return margin > info->enable_cp_para[i].vbat_diff &&
+			       soc < info->enable_cp_para[i].soc_threshold;
+	}
+	return true;
+}
+
+static int mca_quick_charge_judge_enable_cp_baa_locked(struct mca_quick_charge_info *info)
+{
+	struct mca_quick_charge_volt_para_info *volt =
+		info->proc_data.cur_volt_para[FG_IC_MASTER];
+	int vbat, cycle, soc, target;
+
+	if (!info->anti_overvoltage_strategy)
+		return 0;
+
+	soc = strategy_class_fg_ops_get_soc();
+	if (soc < 0 || strategy_class_fg_ops_get_voltage(&vbat) ||
+	    strategy_class_fg_ops_get_cyclecount(&cycle) || cycle < 0)
+		return -EIO;
+	info->cyclecount = cycle;
+	target = volt->volt_para[volt->volt_para_size - 1].voltage;
+	if (cycle >= info->drop_fv_cycle)
+		target += info->drop_fv_value;
+	return mca_quick_charge_cp_margin_ok(info, cycle, target - vbat, soc) ?
+		0 : -EPERM;
+}
+
+static int mca_quick_charge_judge_enable_cp(struct mca_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charge_judge_enable_cp_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charge_judge_enable_cp_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
 static void mca_quick_charge_start_charging(struct mca_quick_charge_info *info)
 {
 	int ret;
@@ -1973,6 +2164,12 @@ static void mca_quick_charge_start_charging(struct mca_quick_charge_info *info)
 	ret = mca_quick_charge_judge_temp(info);
 	if (ret) {
 		mca_log_info("temp range invalid\n");
+		return;
+	}
+
+	ret = mca_quick_charge_judge_enable_cp(info);
+	if (ret) {
+		mca_log_info("CP voltage margin or cycle query invalid\n");
 		return;
 	}
 
@@ -2032,11 +2229,11 @@ static void mca_quick_charge_start_charging(struct mca_quick_charge_info *info)
 	if (info->proc_data.ffc_flag)
 		strategy_class_fg_set_fastcharge(true);
 
-	schedule_delayed_work(&info->monitor_work, 0);
+	qc_queue(info, &info->monitor_work,
+		 0, WORK_SYSTEM);
 	if (info->vfc_para.support_cp_vfc)
-		schedule_delayed_work(
-			&info->vfc_work,
-			msecs_to_jiffies(MCA_QUICK_CHG_VFC_INTERVAL));
+		qc_queue(info, &info->vfc_work,
+			 msecs_to_jiffies(MCA_QUICK_CHG_VFC_INTERVAL), WORK_SYSTEM);
 	return;
 }
 
@@ -2112,7 +2309,7 @@ mca_quick_charge_pre_charge_check(struct mca_quick_charge_info *info)
 
 	if (info->force_stop || !info->cur_support_mode ||
 	    !info->sysfs_data.chg_enable || info->taper_done_no_retry ||
-	    !info->batt_auth || info->batt_missing)
+	    !info->batt_auth || info->batt_missing || READ_ONCE(info->batt_emerg))
 		return;
 
 	if (mca_quick_charge_check_chg_done(info)) {
@@ -2171,12 +2368,79 @@ mca_quick_charge_pre_charge_check(struct mca_quick_charge_info *info)
 	mca_log_info("Release mutex_lock\n");
 }
 
+static int mca_quick_charge_check_switch_ffc_mode_baa_locked(
+	struct mca_quick_charge_info *info)
+{
+	struct mca_quick_charge_batt_para_info *batt = &info->batt_para[FG_IC_MASTER];
+	struct mca_quick_charge_temp_para_info *temp;
+	struct mca_quick_charge_volt_para_info *normal, *ffc;
+	int index = info->proc_data.temp_para_index[FG_IC_MASTER];
+	int vbat_th, iterm, batt_temp = 0;
+	bool aged = info->cyclecount >= info->drop_fv_cycle;
+
+	if (!batt->temp_info)
+		return -1;
+	if (!info->proc_data.ffc_flag)
+		return 0;
+	if (index < 0 || index >= batt->temp_para_size)
+		return -1;
+
+	temp = &batt->temp_info[index];
+	normal = &temp->volt_info;
+	ffc = &temp->volt_ffc_info;
+	if (normal->volt_para_size <= 0 || ffc->volt_para_size <= 0 ||
+	    !normal->volt_para || !ffc->volt_para)
+		return -1;
+
+	vbat_th = normal->volt_para[normal->volt_para_size - 1].voltage -
+		info->quick_chg_fv_hys;
+	iterm = ffc->volt_para[ffc->volt_para_size - 1].current_min;
+	if (aged) {
+		vbat_th += info->drop_fv_value;
+		(void)strategy_class_fg_ops_get_temperature(&batt_temp);
+		iterm -= batt_temp < 350 ? 200 : 500;
+	}
+	if (info->proc_data.vbat[FG_IC_MASTER] < vbat_th)
+		return 0;
+	if (info->curr_max >= iterm &&
+	    (info->proc_data.ibat_queue.avg >= iterm ||
+	     ktime_get_boottime_seconds() - info->time_start < 60))
+		return 0;
+
+	if (aged)
+		info->taper_done_no_retry = true;
+	info->proc_data.ffc_flag = 0;
+	info->switch_normal = true;
+	info->proc_data.zone_changed = 1;
+	info->proc_data.cur_volt_para[FG_IC_MASTER] = normal;
+	info->proc_data.temp_max_fv[FG_IC_MASTER] = temp->temp_para.normal_max_fv;
+	return 0;
+}
+
+static int mca_quick_charge_check_switch_ffc_mode(
+	struct mca_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charge_check_switch_ffc_mode_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charge_check_switch_ffc_mode_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
 static int mca_quick_charge_select_volt_para(struct mca_quick_charge_info *info)
 {
 	int ret;
 
 	ret = mca_quick_charge_can_tbat_do_charge(FG_IC_MASTER, info,
 						  info->init_volt_para);
+	if (ret)
+		return ret;
+
+	ret = mca_quick_charge_check_switch_ffc_mode(info);
 	if (ret)
 		return ret;
 
@@ -2194,7 +2458,7 @@ static int mca_quick_charge_select_volt_para(struct mca_quick_charge_info *info)
 #define QUICK_CHARGE_TERMATIN_TIMEOUT 5
 #define QUICK_CHARGE_VTERM_HYS 3
 static void
-mca_quick_charge_check_charge_done(struct mca_quick_charge_info *info)
+mca_quick_charge_check_charge_done_baa_locked(struct mca_quick_charge_info *info)
 {
 	int last_volt_stage;
 	int vbat_th, vterm, iterm, ratio;
@@ -2245,46 +2509,93 @@ mca_quick_charge_check_charge_done(struct mca_quick_charge_info *info)
 	}
 }
 
+static void
+mca_quick_charge_check_charge_done(struct mca_quick_charge_info *info)
+{
+	bool locked;
+
+	if (!info)
+		mca_quick_charge_check_charge_done_baa_locked(info);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	mca_quick_charge_check_charge_done_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+}
+
+/* Recovered from haotian mca_strategy_quickchg.ko BTF and .text+0xae04.
+ * Five-column order: ratio, cycle limit, current gap, voltage gap, multiplier.
+ * Table order is significant: the first matching row wins.
+ */
 static int mca_quick_charge_get_vstep(int cur_cap,
-				      struct mca_quick_charge_info *info)
+	struct mca_quick_charge_info *info, int vbat_gap)
 {
 	int i;
 	int vstep = 0;
-	bool decrease = false;
+	bool decrease = cur_cap <= 0;
+	s64 cur_gap = cur_cap;
 
-	if (cur_cap <= 0) {
-		cur_cap = -cur_cap;
-		decrease = true;
-	}
+	if (cur_gap < 0)
+		cur_gap = -cur_gap;
 
-	/* cv can not add step */
-	if (info->proc_data.cur_stage[0] % 2 && !decrease)
+	/* CV cannot increase the step. */
+	if (info->proc_data.cur_stage[FG_IC_MASTER] % 2 && !decrease)
 		return MCA_QUICK_CHG_DEFAULT_VSTEP;
 
 	for (i = 0; i < VSTEP_PARA_MAX_GROUP; i++) {
-		if (!info->vstep_para[i].volt_ratio)
-			break;
+		const struct mca_quick_charge_volt_step_para *para =
+			&info->vstep_para[i];
 
-		if (info->vstep_para[i].volt_ratio != info->proc_data.ratio)
+		if (!para->volt_ratio)
+			break;
+		if (para->volt_ratio != info->proc_data.ratio ||
+		    para->cur_gap > cur_gap)
 			continue;
 
-		if (info->vstep_para[i].cur_gap <= cur_cap) {
-			vstep = MCA_QUICK_CHG_DEFAULT_VSTEP *
-				info->vstep_para[i].vstep_ratio;
-			break;
-		}
+		/* Stock enables the extra filters only for this DT strategy. */
+		if (info->vstep_para_columns == 5 &&
+		    info->anti_overvoltage_strategy &&
+		    (info->cyclecount > para->cycle_count ||
+		     vbat_gap < para->vbat_gap))
+			continue;
+
+		vstep = MCA_QUICK_CHG_DEFAULT_VSTEP * para->vstep_ratio;
+		/* Stock .text+0xaed4 reads temp_para_index[MASTER], not mode. */
+		if (info->vstep_para_columns == 5 && info->base_flip_same &&
+		    info->proc_data.temp_para_index[FG_IC_MASTER] == 1 &&
+		    para->vstep_ratio >= 5)
+			vstep = 4 * MCA_QUICK_CHG_DEFAULT_VSTEP;
+		break;
 	}
 
-	if (!vstep)
-		vstep = MCA_QUICK_CHG_DEFAULT_VSTEP;
+	return vstep ? vstep : MCA_QUICK_CHG_DEFAULT_VSTEP;
+}
 
-	return vstep;
+/* Stock regulation .text+0x8950..0x8998 caps the table step near CV
+ * and at 800 cycles. Keep legacy three-column regulation unchanged.
+ */
+static int mca_quick_charge_select_vstep(struct mca_quick_charge_info *info,
+	int cur_gap, int vbat_th, int vbat)
+{
+	s64 limit = vbat_th;
+
+	if (info->vstep_para_columns == 5) {
+		if (strategy_class_fg_ops_get_cyclecount(&info->cyclecount) ||
+		    info->cyclecount < 0 || info->cyclecount >= 800)
+			return MCA_QUICK_CHG_DEFAULT_VSTEP;
+		if (info->cyclecount >= info->drop_fv_cycle)
+			limit += info->drop_fv_value;
+		if (vbat > limit - 100)
+			return MCA_QUICK_CHG_DEFAULT_VSTEP;
+	}
+
+	return mca_quick_charge_get_vstep(cur_gap, info, vbat_th - vbat);
 }
 
 #define OVER_VOLATGE_COUNT 3
 #define DEC_FCC_MA_HYS 1000
 #define MIN_FLOAT_VOLATGE 4400
-static int mca_quick_charger_get_secure_cur(struct mca_quick_charge_info *info)
+static int mca_quick_charger_get_secure_cur_baa_locked(struct mca_quick_charge_info *info)
 {
 	int vbat = info->proc_data.vbat[FG_IC_MASTER];
 	int ibatt = info->proc_data.ibat[FG_IC_MASTER];
@@ -2330,6 +2641,19 @@ static int mca_quick_charger_get_secure_cur(struct mca_quick_charge_info *info)
 		     info->proc_data.secure_info.secure_cur);
 	secure_cur = info->proc_data.secure_info.secure_cur;
 	return secure_cur;
+}
+
+static int mca_quick_charger_get_secure_cur(struct mca_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charger_get_secure_cur_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charger_get_secure_cur_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 static void
@@ -2393,8 +2717,100 @@ mca_eu_pps_anti_disconnection_strategy(struct mca_quick_charge_info *info)
 	mca_log_info(" count %d \n", count);
 }
 
+/* Stock .text+0xaf14: table cycles are exclusive upper bounds. */
+static int mca_quick_charge_update_jeita_fcc_baa_locked(struct mca_quick_charge_info *info)
+{
+	struct mca_quick_charge_process_data *proc = &info->proc_data;
+	struct mca_quick_charge_volt_para_info *volt =
+		proc->cur_volt_para[FG_IC_MASTER];
+	int jeita_fcc = volt->volt_para[proc->cur_stage[FG_IC_MASTER] / 2].current_max;
+	int drop = 0, i, cycle;
+
+	/* A missing optional table preserves the previous source behavior. */
+	if (!info->drop_fcc_para_size || info->cyclecount < info->drop_fv_cycle)
+		return jeita_fcc;
+
+	if (proc->vbat[FG_IC_MASTER] >=
+	    volt->volt_para[volt->volt_para_size - 1].voltage - 20 &&
+	    !strategy_class_fg_ops_get_cyclecount(&cycle) && cycle >= 0) {
+		info->cyclecount = cycle;
+		for (i = 0; i < info->drop_fcc_para_size; i++) {
+			if (cycle < info->drop_fcc_para[i].cyclecount) {
+				drop = info->drop_fcc_para[i].drop_fcc_step;
+				break;
+			}
+		}
+	}
+
+	jeita_fcc -= proc->decrease_sum;
+	if (jeita_fcc <= proc->taper_fcc_ma)
+		return proc->taper_fcc_ma + 100;
+
+	if (proc->ibat_total <= jeita_fcc) {
+		if (drop > INT_MAX - proc->decrease_sum)
+			proc->decrease_sum = INT_MAX;
+		else
+			proc->decrease_sum += drop;
+	}
+	return jeita_fcc;
+}
+
+static int mca_quick_charge_update_jeita_fcc(struct mca_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charge_update_jeita_fcc_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charge_update_jeita_fcc_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
+}
+
 /* todo:add multi battery process */
-static int mca_quick_charge_select_max_ibat(struct mca_quick_charge_info *info)
+static int mca_quick_charge_set_batt_safe_ratio(struct mca_quick_charge_info *info,
+					     int ratio)
+{
+	int ret;
+
+	if (ratio < 0 || ratio > 99)
+		return -EINVAL;
+
+	mutex_lock(&info->batt_safe_lock);
+	ret = charger_partition_write_batt_safe_ilim(ratio);
+	if (!ret)
+		info->sysfs_data.cur_ratio = ratio;
+	mutex_unlock(&info->batt_safe_lock);
+	return ret;
+}
+
+static int mca_quick_charge_vote_batt_safe(struct mca_quick_charge_info *info,
+					 int cur_stage, int cur_max)
+{
+	int ratio, ret = 0;
+
+	if (!info->support_batt_safe_lvl || !READ_ONCE(info->batt_safe_active))
+		return 0;
+
+	mutex_lock(&info->batt_safe_lock);
+	if (!info->batt_safe_ilim_loaded && !info->sysfs_data.cur_ratio) {
+		ret = charger_partition_read_batt_safe_ilim(&ratio);
+		if (ret)
+			goto out;
+		info->sysfs_data.cur_ratio = ratio;
+		info->batt_safe_ilim_loaded = true;
+	}
+	ratio = info->sysfs_data.cur_ratio;
+	if (ratio > 0 && ratio < 100 && !cur_stage)
+		ret = mca_vote(info->curr_max_voter, "batt_safe", true,
+			       div_s64((s64)cur_max * ratio, 100));
+out:
+	mutex_unlock(&info->batt_safe_lock);
+	return ret;
+}
+
+static int mca_quick_charge_select_max_ibat_baa_locked(struct mca_quick_charge_info *info)
 {
 	struct mca_quick_charge_process_data *proc_data = &(info->proc_data);
 	int cur_stage = proc_data->cur_stage[FG_IC_MASTER];
@@ -2412,6 +2828,11 @@ static int mca_quick_charge_select_max_ibat(struct mca_quick_charge_info *info)
 	int delta_cur = info->smartchg_data.delta_ichg;
 	int base_limit_curr;
 
+	/* Stock calls the helper twice when anti-overvoltage is enabled. */
+	if (info->anti_overvoltage_strategy)
+		(void)mca_quick_charge_update_jeita_fcc(info);
+	cur_max = mca_quick_charge_update_jeita_fcc(info);
+
 	if (info->smartchg_data.fcc)
 		cur_max = min(cur_max, info->smartchg_data.fcc);
 	if (info->support_ichg_cutoff_priority)
@@ -2421,6 +2842,7 @@ static int mca_quick_charge_select_max_ibat(struct mca_quick_charge_info *info)
 
 	mca_log_err("cur_stage %d cur_max %d delta_cur %d cur_work_cp %d\n",
 		    cur_stage, cur_max, delta_cur, proc_data->cur_work_cp);
+	(void)mca_quick_charge_vote_batt_safe(info, cur_stage, cur_max);
 	if (info->dtpt_status)
 		cur_max = cur_max * MCA_DTPT_MOLECULE_SCALE /
 			  MCA_DTPT_DENOM_SCALE;
@@ -2443,6 +2865,9 @@ static int mca_quick_charge_select_max_ibat(struct mca_quick_charge_info *info)
 		cur_max = min(cur_max, secure_cur);
 
 	cur_max = min(cur_max, channel_cur);
+	if (mca_strategy_is_support_pps_100w() &&
+	    proc_data->adp_type == XM_CHARGER_TYPE_PD_VERIFY)
+		cur_max = min(cur_max, proc_data->non_mi_pps_curr);
 	cur_max = min(cur_max, proc_data->temp_max_cur[FG_IC_MASTER]);
 	if (proc_data->max_adap_ibat)
 		cur_max = min(cur_max, proc_data->max_adap_ibat);
@@ -2454,7 +2879,7 @@ static int mca_quick_charge_select_max_ibat(struct mca_quick_charge_info *info)
 		cur_max = max(cur_max, cur_min);
 
 	if (info->proc_data.adp_type == XM_CHARGER_TYPE_PD_VERIFY &&
-	    !info->is_eu_model) {
+	    !info->is_eu_model && !mca_strategy_is_support_pps_100w()) {
 		cur_max -= 200;
 		if (cur_max > MCA_QUICK_CHG_PPS_BOOST_FCC_CURR_TH)
 			cur_max = MCA_QUICK_CHG_PPS_BOOST_FCC_CURR_TH;
@@ -2469,7 +2894,21 @@ static int mca_quick_charge_select_max_ibat(struct mca_quick_charge_info *info)
 			cur_max = min(cur_max, base_limit_curr);
 		mca_quick_charger_set_flip_cur(info);
 	}
+	info->curr_max = cur_max;
 	return cur_max;
+}
+
+static int mca_quick_charge_select_max_ibat(struct mca_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charge_select_max_ibat_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charge_select_max_ibat_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 /* now only support single 1S battery, 1S2P battery to do */
@@ -2631,7 +3070,7 @@ static int mca_qc_quick_charge_regulation(struct mca_quick_charge_info *info)
 }
 
 static int
-mca_quick_charge_select_min_vbatt_th(struct mca_quick_charge_info *info)
+mca_quick_charge_select_min_vbatt_th_baa_locked(struct mca_quick_charge_info *info)
 {
 	int volt_para_size =
 		info->proc_data.cur_volt_para[FG_IC_MASTER]->volt_para_size;
@@ -2649,6 +3088,20 @@ mca_quick_charge_select_min_vbatt_th(struct mca_quick_charge_info *info)
 	}
 
 	return vbat_th;
+}
+
+static int
+mca_quick_charge_select_min_vbatt_th(struct mca_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charge_select_min_vbatt_th_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charge_select_min_vbatt_th_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 #define SINGLE_CP_VTERM_ADJUST_PERIOD 4
@@ -2838,7 +3291,7 @@ strategy_quickchg_enable_buck_charging(struct mca_quick_charge_info *info,
 #define MCA_QUICK_CHG_O11U_P1CN3 0x10003
 
 /* todo: add mutil battery process */
-static int mca_quick_charge_regulation(struct mca_quick_charge_info *info)
+static int mca_quick_charge_regulation_baa_locked(struct mca_quick_charge_info *info)
 {
 	int vbat = info->proc_data.vbat[FG_IC_MASTER];
 	int ibat = info->proc_data.ibat_total;
@@ -2875,7 +3328,8 @@ static int mca_quick_charge_regulation(struct mca_quick_charge_info *info)
 	}
 
 	vbat_th = mca_quick_charge_select_min_vbatt_th(info);
-	vstep = mca_quick_charge_get_vstep(cur_max - ibat, info);
+	vstep = mca_quick_charge_select_vstep(info, cur_max - ibat,
+					    vbat_th, vbat);
 
 	if (info->proc_data.adp_type != XM_CHARGER_TYPE_PPS) {
 		info->proc_data.ibus_compensation = 0;
@@ -3023,6 +3477,19 @@ static int mca_quick_charge_regulation(struct mca_quick_charge_info *info)
 		mca_log_err("regulation req adp volt failed\n");
 
 	return ret;
+}
+
+static int mca_quick_charge_regulation(struct mca_quick_charge_info *info)
+{
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charge_regulation_baa_locked(info);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charge_regulation_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 static int
@@ -3185,7 +3652,7 @@ static void mca_quick_charge_try2_multi_path(struct mca_quick_charge_info *info)
 	proc_data->dual_cp_count++;
 }
 
-static void mca_check_cp_work_mode(struct mca_quick_charge_info *info)
+static void mca_check_cp_work_mode_baa_locked(struct mca_quick_charge_info *info)
 {
 	struct mca_quick_charge_process_data *proc_data = &info->proc_data;
 	int cur_stage = proc_data->cur_stage[FG_IC_MASTER];
@@ -3317,10 +3784,22 @@ static void mca_check_cp_work_mode(struct mca_quick_charge_info *info)
 	info->pd_switch_to_pmic = false;
 	info->boost_done = false;
 	if (info->vfc_para.support_cp_vfc)
-		schedule_delayed_work(
-			&info->vfc_work,
-			msecs_to_jiffies(MCA_QUICK_CHG_VFC_INTERVAL));
+		qc_queue(info, &info->vfc_work,
+			 msecs_to_jiffies(MCA_QUICK_CHG_VFC_INTERVAL), WORK_SYSTEM);
 	info->cur_cp_work_mode = select_mode;
+}
+
+static void mca_check_cp_work_mode(struct mca_quick_charge_info *info)
+{
+	bool locked;
+
+	if (!info)
+		mca_check_cp_work_mode_baa_locked(info);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	mca_check_cp_work_mode_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
 }
 
 static void
@@ -3362,9 +3841,8 @@ static void mca_quick_charge_pps_ptf_work(struct work_struct *work)
 			}
 		}
 
-		schedule_delayed_work(
-			&info->pps_ptf_work,
-			msecs_to_jiffies(MCA_QUICK_CHG_PPS_PTF_INTERVAL));
+		qc_queue(info, &info->pps_ptf_work,
+			 msecs_to_jiffies(MCA_QUICK_CHG_PPS_PTF_INTERVAL), WORK_SYSTEM);
 	} else {
 		check_mum = 0;
 	}
@@ -3398,12 +3876,51 @@ static void mca_quick_charge_ibus_queue_push(struct mca_quick_charge_info *info,
 		     info->proc_data.ibus_queue.avg);
 }
 
-static void mca_quick_charge_monitor_work(struct work_struct *work)
+static void mca_quick_charge_delay_enable_pmic_work(struct work_struct *work)
+{
+	struct mca_quick_charge_info *info = container_of(
+		work, struct mca_quick_charge_info, delay_enable_pmic_work.work);
+	int fast_charge = strategy_class_fg_get_fastcharge();
+
+	if (fast_charge || info->switch_normal) {
+		info->switch_normal = false;
+		WRITE_ONCE(info->proc_data.drop_float_volt_done, true);
+	}
+	strategy_class_fg_set_fastcharge(false);
+	mca_quick_charge_msleep(2500, info);
+	mca_vote(info->buck_charge_enable_voter, "cp_chg_done", false, 0);
+	mca_vote(info->buck_input_voter, "cp_chg_done", false, 0);
+}
+
+static void mca_quick_charge_schedule_pmic(struct mca_quick_charge_info *info)
+{
+	if (info->cyclecount < info->drop_fv_cycle)
+		return;
+
+	mca_vote(info->buck_charge_enable_voter, "cp_chg_done", true, 0);
+	mca_vote(info->buck_input_voter, "cp_chg_done", true, 1600);
+	qc_queue(info, &info->delay_enable_pmic_work,
+		 msecs_to_jiffies(30000), WORK_SYSTEM);
+}
+
+static void mca_quick_charge_ibat_queue_push(struct mca_quick_charge_info *info,
+	int ibat)
+{
+	struct mca_quick_charge_ibat_queue_info *queue = &info->proc_data.ibat_queue;
+
+	queue->sum -= queue->data[queue->index];
+	queue->data[queue->index] = ibat;
+	queue->sum += ibat;
+	queue->index = (queue->index + 1) % ARRAY_SIZE(queue->data);
+	queue->count = min(queue->count + 1, (int)ARRAY_SIZE(queue->data));
+	queue->avg = queue->sum / queue->count;
+}
+
+static void mca_quick_charge_monitor_work_baa_locked(struct work_struct *work)
 {
 	struct mca_quick_charge_info *info = container_of(
 		work, struct mca_quick_charge_info, monitor_work.work);
 	int ret;
-	bool need_goto_taper = false;
 	static int last_ffc_flag;
 
 	if (!strategy_class_fg_is_chip_ok()) {
@@ -3413,6 +3930,7 @@ static void mca_quick_charge_monitor_work(struct work_struct *work)
 
 	if (info->vfc_para.support_cp_vfc)
 		mca_quick_charge_ibus_queue_push(info, info->proc_data.ibus);
+	mca_quick_charge_ibat_queue_push(info, info->proc_data.ibat_total);
 
 	ret = mca_quick_charge_judge_thermal_vote(info, false);
 	if (ret)
@@ -3420,12 +3938,12 @@ static void mca_quick_charge_monitor_work(struct work_struct *work)
 
 	if (info->is_platform_qc) {
 		ret = mca_qc_quick_charge_is_charge_abnormal(info);
-		need_goto_taper = mca_qc_check_if_goto_taper(info);
+		(void)mca_qc_check_if_goto_taper(info);
 	} else {
 		ret = mca_quick_charge_is_charge_abnormal(info);
-		need_goto_taper = mca_check_if_goto_hw_taper(info);
+		(void)mca_check_if_goto_hw_taper(info);
 	}
-	if (ret || need_goto_taper)
+	if (ret)
 		goto out;
 
 	ret = mca_quick_charge_select_volt_para(info);
@@ -3440,7 +3958,10 @@ static void mca_quick_charge_monitor_work(struct work_struct *work)
 		strategy_class_fg_set_fastcharge(info->proc_data.ffc_flag);
 
 	mca_quick_charge_check_charge_done(info);
-	if (info->proc_data.charge_flag == MCA_QUICK_CHG_STS_CHARGE_DONE) {
+	if (info->proc_data.charge_flag == MCA_QUICK_CHG_STS_CHARGE_DONE ||
+	    info->taper_done_no_retry) {
+		strategy_class_fg_set_allow_new_soc_smooth(1);
+		mca_quick_charge_schedule_pmic(info);
 		mca_log_info("monitor qc charge done\n");
 		goto out;
 	}
@@ -3464,11 +3985,26 @@ static void mca_quick_charge_monitor_work(struct work_struct *work)
 	}
 
 	last_ffc_flag = info->proc_data.ffc_flag;
-	schedule_delayed_work(&info->monitor_work,
-			      msecs_to_jiffies(MCA_QUICK_CHG_FAST_INTERVAL));
+	qc_queue(info, &info->monitor_work,
+		 msecs_to_jiffies(MCA_QUICK_CHG_FAST_INTERVAL), WORK_SYSTEM);
 	return;
 out:
 	mca_quick_charge_stop_charging(info);
+}
+
+static void mca_quick_charge_monitor_work(struct work_struct *work)
+{
+	struct mca_quick_charge_info *info = container_of(
+		work, struct mca_quick_charge_info, monitor_work.work);
+	bool locked;
+
+	if (!info)
+		mca_quick_charge_monitor_work_baa_locked(work);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	mca_quick_charge_monitor_work_baa_locked(work);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
 }
 
 static void mca_quick_charge_vfc_work(struct work_struct *work)
@@ -3483,8 +4019,8 @@ static void mca_quick_charge_vfc_work(struct work_struct *work)
 	strategy_quickchg_map_ibus_to_fsw(info, &fsw_target);
 	strategy_quickchg_update_cp_fsw(info, fsw_target);
 
-	schedule_delayed_work(&info->vfc_work,
-			      msecs_to_jiffies(MCA_QUICK_CHG_VFC_INTERVAL));
+	qc_queue(info, &info->vfc_work,
+		 msecs_to_jiffies(MCA_QUICK_CHG_VFC_INTERVAL), WORK_SYSTEM);
 }
 
 static void
@@ -3499,6 +4035,10 @@ static void mca_quick_charge_exit_charging(struct mca_quick_charge_info *info)
 	mca_eu_pps_anti_disconnection_strategy(info);
 	mca_log_err("exit quick charge\n");
 	mca_quick_charge_force_stop_charging(info);
+	cancel_delayed_work_sync(&info->delay_enable_pmic_work);
+	mca_vote(info->buck_charge_enable_voter, "cp_chg_done", false, 0);
+	mca_vote(info->buck_input_voter, "cp_chg_done", false, 0);
+	info->switch_normal = false;
 	memset(&info->proc_data, 0, sizeof(info->proc_data));
 }
 
@@ -3511,6 +4051,13 @@ static int mca_quick_charge_process_event(int event, int value, void *data)
 
 	mca_log_info("event: %d, value: %d\n", event, value);
 	switch (event) {
+	case MCA_EVENT_BATT_SAFE_LVL:
+		WRITE_ONCE(info->batt_safe_active, true);
+		break;
+	case MCA_EVENT_BATT_EMERG:
+		WRITE_ONCE(info->batt_emerg, 1);
+		mca_vote(info->chg_disable_voter, "batt_emerg", true, value);
+		break;
 	case MCA_EVENT_MASTER_BATT_CLOSE:
 		mca_log_err("master batt close event %d\n", value);
 		info->base_close_curr = value *
@@ -3568,16 +4115,12 @@ static int mca_quick_charge_process_event(int event, int value, void *data)
 		if (info->fake_pps_ptf != 0 &&
 		    (value == XM_CHARGER_TYPE_PD_VERIFY ||
 		     value == XM_CHARGER_TYPE_PPS))
-			schedule_delayed_work(
-				&info->pps_ptf_work,
-				msecs_to_jiffies(
-					MCA_QUICK_CHG_PPS_PTF_INTERVAL));
+			qc_queue(info, &info->pps_ptf_work,
+				 msecs_to_jiffies(MCA_QUICK_CHG_PPS_PTF_INTERVAL), WORK_SYSTEM);
 
 		if (value == XM_CHARGER_TYPE_PPS && info->is_eu_model)
-			schedule_delayed_work(
-				&info->pps_ptf_work,
-				msecs_to_jiffies(
-					MCA_QUICK_CHG_PPS_PTF_INTERVAL));
+			qc_queue(info, &info->pps_ptf_work,
+				 msecs_to_jiffies(MCA_QUICK_CHG_PPS_PTF_INTERVAL), WORK_SYSTEM);
 		break;
 	case MCA_EVENT_CHARGE_CAP_CHANGE:
 		info->proc_data.type_chg = 1;
@@ -3701,7 +4244,7 @@ static int mca_quick_charge_process_event(int event, int value, void *data)
 	return 0;
 }
 
-static int mca_quick_charge_get_status(int status, void *value, void *data)
+static int mca_quick_charge_get_status_baa_locked(int status, void *value, void *data)
 {
 	struct mca_quick_charge_info *info =
 		(struct mca_quick_charge_info *)data;
@@ -3786,6 +4329,9 @@ static int mca_quick_charge_get_status(int status, void *value, void *data)
 					   .voltage -
 			   info->smartchg_data.delta_fv - info->fv_hys_delta_mv;
 		break;
+	case STRATEGY_STATUS_TYPE_QC_DROP_FLOAT_VOLT_DONE:
+		*cur_val = READ_ONCE(info->proc_data.drop_float_volt_done);
+		break;
 	case STRATEGY_STATUS_TYPE_QC_TAPER_DONE_NO_RETRY:
 		*cur_val = info->taper_done_no_retry;
 		break;
@@ -3797,6 +4343,20 @@ static int mca_quick_charge_get_status(int status, void *value, void *data)
 	}
 
 	return 0;
+}
+
+static int mca_quick_charge_get_status(int status, void *value, void *data)
+{
+	struct mca_quick_charge_info *info = data;
+	bool locked;
+	int result;
+
+	if (!info)
+		return mca_quick_charge_get_status_baa_locked(status, value, data);
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	result = mca_quick_charge_get_status_baa_locked(status, value, data);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+	return result;
 }
 
 static int mca_quick_charge_parse_volt_para(
@@ -4148,7 +4708,7 @@ static int mca_quick_charge_parse_batt_info(struct mca_quick_charge_info *info,
 
 static const int batt_para_cc_thr_list[] = { 0, 50, 100, 150, 300, 800 };
 
-static void update_batt_para(struct mca_quick_charge_info *info)
+static void update_batt_para_baa_locked(struct mca_quick_charge_info *info)
 {
 	static int curr_batt_index[FG_SITE_MAX];
 	static int last_batt_index[FG_SITE_MAX];
@@ -4182,30 +4742,70 @@ static void update_batt_para(struct mca_quick_charge_info *info)
 		curr_batt_index[FG_IC_MASTER], curr_batt_index[FG_IC_SLAVE]);
 }
 
+static void update_batt_para(struct mca_quick_charge_info *info)
+{
+	bool locked;
+
+	if (!info)
+		update_batt_para_baa_locked(info);
+	if (!info)
+		return;
+	locked = mca_baa_guard_lock(&info->baa_guard);
+	update_batt_para_baa_locked(info);
+	mca_baa_guard_unlock(&info->baa_guard, locked);
+}
+
 static void
 mca_quick_charge_parse_vstep_para(struct mca_quick_charge_info *info)
 {
 	struct device_node *node = info->dev->of_node;
-	int row, col, len;
-	int data[VSTEP_PARA_MAX_GROUP * MCA_QUICK_CHG_VSTEP_PARA_MAX] = { 0 };
+	struct mca_quick_charge_volt_step_para table[VSTEP_PARA_MAX_GROUP] = {0};
+	int data[VSTEP_PARA_MAX_GROUP * 5] = {0};
+	u32 columns;
+	int row, len, count;
+
+	count = of_property_count_strings(node, "vstep_para");
+	if (of_property_read_u32(node, "xiaomi,vstep-para-columns", &columns)) {
+		/* Multiples of both formats retain legacy interpretation.
+		 * Such five-column tables must explicitly declare their width.
+		 */
+		columns = count > 0 && count % 3 ? 5 : 3;
+	}
+	if (columns != 3 && columns != 5) {
+		mca_log_err("invalid vstep column count: %u\n", columns);
+		return;
+	}
 
 	len = mca_parse_dts_string_array(node, "vstep_para", data,
-					 VSTEP_PARA_MAX_GROUP,
-					 MCA_QUICK_CHG_VSTEP_PARA_MAX);
+				       VSTEP_PARA_MAX_GROUP, columns);
 	if (len < 0)
 		return;
 
-	for (row = 0; row < len / MCA_QUICK_CHG_VSTEP_PARA_MAX; row++) {
-		col = row * MCA_QUICK_CHG_VSTEP_PARA_MAX +
-		      MCA_QUICK_CHG_VOLT_RATIO;
-		info->vstep_para[row].volt_ratio = data[col];
-		col = row * MCA_QUICK_CHG_VSTEP_PARA_MAX +
-		      MCA_QUICK_CHG_CURRENT;
-		info->vstep_para[row].cur_gap = data[col];
-		col = row * MCA_QUICK_CHG_VSTEP_PARA_MAX +
-		      MCA_QUICK_CHG_VSTEP_RATIO;
-		info->vstep_para[row].vstep_ratio = data[col];
+	for (row = 0; row < len / columns; row++) {
+		int *entry = &data[row * columns];
+
+		table[row].volt_ratio = entry[0];
+		if (columns == 5) {
+			table[row].cycle_count = entry[1];
+			table[row].cur_gap = entry[2];
+			table[row].vbat_gap = entry[3];
+			table[row].vstep_ratio = entry[4];
+		} else {
+			table[row].cur_gap = entry[1];
+			table[row].vstep_ratio = entry[2];
+		}
+		if (table[row].volt_ratio <= 0 || table[row].cycle_count < 0 ||
+		    table[row].cur_gap < 0 || table[row].vbat_gap < 0 ||
+		    table[row].vstep_ratio < 0 ||
+		    table[row].vstep_ratio > INT_MAX / MCA_QUICK_CHG_DEFAULT_VSTEP) {
+			mca_log_err("invalid vstep row %d\n", row);
+			return;
+		}
 	}
+
+	memcpy(info->vstep_para, table, sizeof(table));
+	info->vstep_para_columns = columns;
+	mca_log_info("vstep table: %d rows, %u columns\n", len / columns, columns);
 }
 
 static void mca_quick_charge_parse_pmic_single_cp_charging_info(
@@ -4292,6 +4892,16 @@ mca_quick_charge_parse_chg_mode_info(struct device_node *node,
 		     info->div_delta_ibat[CHG_MODE_DIV1],
 		     info->div_delta_ibat[CHG_MODE_DIV2],
 		     info->div_delta_ibat[CHG_MODE_DIV4]);
+
+	ret = mca_parse_dts_u32_array(node, "non_mi_pps_max_curr", idata,
+				      CHG_MODE_MAX);
+	if (ret) {
+		info->non_mi_pps_max_curr[CHG_MODE_DIV1] = 5000;
+		info->non_mi_pps_max_curr[CHG_MODE_DIV2] = 12000;
+		info->non_mi_pps_max_curr[CHG_MODE_DIV4] = 14000;
+	} else {
+		memcpy(info->non_mi_pps_max_curr, idata, sizeof(idata));
+	}
 
 	ret = mca_parse_dts_u32_array(node, "div_single_curr", idata,
 				      CHG_MODE_MAX);
@@ -4497,6 +5107,57 @@ static void mca_quick_charge_parse_vfc_info(struct mca_quick_charge_info *info)
 	}
 }
 
+static int mca_quick_charge_parse_drop_fcc_para(struct mca_quick_charge_info *info)
+{
+	struct device_node *node = info->dev->of_node;
+	int data[DROP_FCC_PARA_MAX_GROUP * 2] = { 0 };
+	int len, i;
+
+	if (!of_find_property(node, "drop_fcc_para", NULL))
+		return 0;
+	len = mca_parse_dts_string_array(node, "drop_fcc_para", data,
+					 DROP_FCC_PARA_MAX_GROUP, 2);
+	if (len <= 0)
+		return -EINVAL;
+	for (i = 0; i < len; i += 2) {
+		if (data[i] < 0 || data[i + 1] < 0 ||
+		    (i && data[i] <= data[i - 2]))
+			return -EINVAL;
+	}
+	for (i = 0; i < len / 2; i++) {
+		info->drop_fcc_para[i].cyclecount = data[i * 2];
+		info->drop_fcc_para[i].drop_fcc_step = data[i * 2 + 1];
+	}
+	info->drop_fcc_para_size = len / 2;
+	return 0;
+}
+
+static int mca_quick_charge_parse_enable_cp_para(struct mca_quick_charge_info *info)
+{
+	struct device_node *node = info->dev->of_node;
+	int data[ENABLE_CP_PARA_MAX_GROUP * 3] = { 0 };
+	int len, i;
+
+	if (!of_find_property(node, "enable_cp_para", NULL))
+		return 0;
+	len = mca_parse_dts_string_array(node, "enable_cp_para", data,
+					 ENABLE_CP_PARA_MAX_GROUP, 3);
+	if (len <= 0)
+		return -EINVAL;
+	for (i = 0; i < len; i += 3) {
+		if (data[i] < 0 || data[i + 1] < 0 || data[i + 2] < 0 ||
+		    data[i + 2] > 100 || (i && data[i] <= data[i - 3]))
+			return -EINVAL;
+	}
+	for (i = 0; i < len / 3; i++) {
+		info->enable_cp_para[i].cyclecount = data[i * 3];
+		info->enable_cp_para[i].vbat_diff = data[i * 3 + 1];
+		info->enable_cp_para[i].soc_threshold = data[i * 3 + 2];
+	}
+	info->enable_cp_para_size = len / 3;
+	return 0;
+}
+
 static int mca_quick_charge_parse_dt(struct mca_quick_charge_info *info)
 {
 	struct device_node *node = info->dev->of_node;
@@ -4506,6 +5167,9 @@ static int mca_quick_charge_parse_dt(struct mca_quick_charge_info *info)
 		pr_err("device tree node missing\n");
 		return -EINVAL;
 	}
+
+	info->support_batt_safe_lvl =
+		of_property_read_bool(node, "support_batt_safe_lvl");
 
 	/* basic quick charge para */
 	(void)mca_parse_dts_u32(node, "support_ichg_cutoff_priority",
@@ -4604,6 +5268,18 @@ static int mca_quick_charge_parse_dt(struct mca_quick_charge_info *info)
 				&info->pmic_fv_compensation, 0);
 	mca_quick_charge_parse_pmic_single_cp_charging_info(node, info);
 	mca_quick_charge_parse_chg_mode_info(node, info);
+	/* Defaults confirmed in stock parse_dt at 0xaa0/0xac4/0xaf4. */
+	(void)mca_parse_dts_u32(node, "anti-overvoltage-strategy",
+			      &info->anti_overvoltage_strategy, 0);
+	ret = mca_quick_charge_parse_enable_cp_para(info);
+	if (ret)
+		return ret;
+	ret = mca_quick_charge_parse_drop_fcc_para(info);
+	if (ret)
+		return ret;
+	(void)mca_parse_dts_u32(node, "drop_fv_cycle", &info->drop_fv_cycle, 300);
+	(void)mca_parse_dts_u32(node, "drop_fv_value", &info->drop_fv_value, 20);
+	info->base_flip_same = of_property_read_bool(node, "base-flip-same");
 	/* charge para */
 	mca_quick_charge_parse_vstep_para(info);
 	ret = mca_quick_charge_parse_batt_info(info, 0);
@@ -4726,7 +5402,7 @@ static ssize_t mca_quick_charge_sysfs_show(struct device *dev,
 		break;
 	case MCA_QUICK_CHG_CURR_RATIO:
 		len = snprintf(buf, PAGE_SIZE, "%d\n",
-			       info->sysfs_data.cur_ratio);
+			       READ_ONCE(info->sysfs_data.cur_ratio));
 		break;
 	case MCA_QUICK_CHG_VOLT_DEC:
 		len = snprintf(buf, PAGE_SIZE, "%d\n",
@@ -4883,9 +5559,17 @@ static ssize_t mca_quick_charge_sysfs_store(struct device *dev,
 		break;
 	case MCA_QUICK_CHG_CURR_LIMIT:
 		break;
-	case MCA_QUICK_CHG_CURR_RATIO:
-		(void)sscanf(buf, "%d", &info->sysfs_data.cur_ratio);
+	case MCA_QUICK_CHG_CURR_RATIO: {
+		int ratio, ret;
+
+		ret = kstrtoint(buf, 10, &ratio);
+		if (ret)
+			return ret;
+		ret = mca_quick_charge_set_batt_safe_ratio(info, ratio);
+		if (ret)
+			return ret;
 		break;
+	}
 	case MCA_QUICK_CHG_VOLT_DEC:
 		(void)sscanf(buf, "%d", &info->sysfs_data.volt_dec);
 		break;
@@ -5153,7 +5837,6 @@ static int mca_quick_charge_multi_chg_cur_voter_cb(struct mca_votable *votable,
 
 static int mca_quick_charge_create_voter(struct mca_quick_charge_info *info)
 {
-	struct mca_votable *smartchg_ichg_voter = NULL;
 
 	info->voter[0] = mca_create_votable(
 		"div1_single", MCA_VOTE_MIN,
@@ -5211,10 +5894,8 @@ static int mca_quick_charge_create_voter(struct mca_quick_charge_info *info)
 		mca_quick_charge_multi_chg_cur_voter_cb, 0, info);
 	if (IS_ERR(info->multi_chg_cur_voter))
 		goto error;
-	smartchg_ichg_voter = mca_find_votable("smartchg_delta_ichg");
-	if (smartchg_ichg_voter)
-		info->smartchg_data.delta_ichg =
-			mca_get_effective_result(smartchg_ichg_voter);
+	(void)mca_get_effective_result_by_name("smartchg_delta_ichg",
+					       &info->smartchg_data.delta_ichg);
 	mca_log_info("create voter success\n");
 
 	return 0;
@@ -5480,110 +6161,142 @@ static int strategy_quickchg_smartchg_soc_limit_callback(void *data,
 	return 0;
 }
 
-static int strategy_quickchg_smartchg_baa_update_volt_info(
-	struct mca_quick_charge_temp_para_info *qc_temp_para,
-	struct smart_batt_spec *pbatt_spec)
+struct mca_baa_curve_entry {
+	struct mca_quick_charge_volt_para_info *target;
+	struct mca_quick_charge_volt_para *new_curve;
+	struct mca_quick_charge_volt_para *old_curve;
+	int *new_stage;
+	int *old_stage;
+	int count;
+};
+
+struct mca_baa_curve_plan {
+	int count;
+	struct mca_baa_curve_entry entries[];
+};
+
+static void strategy_quickchg_smartchg_baa_finish(void *data, void *opaque, bool committed)
 {
-	struct mca_quick_charge_volt_para_info *volt_info = NULL;
-	struct mca_quick_charge_volt_para *old_volt_para = NULL,
-					  *new_volt_para = NULL;
+	struct mca_quick_charge_info *info = data;
+	struct mca_baa_curve_plan *plan = opaque;
+	int i;
 
-	if (pbatt_spec->ffc)
-		volt_info = &qc_temp_para->volt_ffc_info;
-	else
-		volt_info = &qc_temp_para->volt_info;
-
-	mca_log_info(
-		"wired para type: %d, ffc: %d, idx: %d, size: %d => %d, temp: %d:%d => %d:%d\n",
-		pbatt_spec->type, pbatt_spec->ffc, pbatt_spec->t_range.idx,
-		volt_info->volt_para_size, pbatt_spec->step_size,
-		qc_temp_para->temp_para.temp_low,
-		qc_temp_para->temp_para.temp_high, pbatt_spec->t_range.min,
-		pbatt_spec->t_range.max);
-
-	new_volt_para = kcalloc(pbatt_spec->step_size, sizeof(*new_volt_para),
-				GFP_KERNEL);
-	if (!new_volt_para) {
-		mca_log_err("volt para no mem\n");
-		return -ENOMEM;
+	for (i = 0; i < plan->count; i++) {
+		kfree(committed ? plan->entries[i].old_curve : plan->entries[i].new_curve);
+		kfree(committed ? plan->entries[i].old_stage : plan->entries[i].new_stage);
 	}
-
-	for (int i = 0; i < volt_info->volt_para_size; i++) {
-		mca_log_debug(
-			"volt_para[%d] voltage: %d, current_max: %d, current_min: %d\n",
-			i, volt_info->volt_para[i].voltage,
-			volt_info->volt_para[i].current_max,
-			volt_info->volt_para[i].current_min);
-	}
-
-	for (int i = 0; i < pbatt_spec->step_size; i++) {
-		new_volt_para[i].voltage = pbatt_spec->steps[i].mv;
-		new_volt_para[i].current_max = pbatt_spec->steps[i].ma_h;
-		new_volt_para[i].current_min = pbatt_spec->steps[i].ma_l;
-		mca_log_info(
-			"new_volt_para[%d] voltage: %d, current_max: %d, current_min: %d\n",
-			i, new_volt_para[i].voltage,
-			new_volt_para[i].current_max,
-			new_volt_para[i].current_min);
-	}
-
-	old_volt_para = volt_info->volt_para;
-	volt_info->volt_para = new_volt_para;
-	volt_info->volt_para_size = pbatt_spec->step_size;
-	kfree(old_volt_para);
-
-	return 0;
+	kfree(plan);
+	mca_baa_guard_unlock(&info->baa_guard, true);
 }
 
-#define MCA_QUICK_CHARGE_MAX_VOLT_STEP_SIZE 8
-static int strategy_quickchg_smartchg_update_baa_para(void *data,
-						      char *baa_para,
-						      int ffc_size,
-						      int normal_size)
+static void *strategy_quickchg_smartchg_baa_prepare(void *data, char *para,
+				       int ffc, int normal)
 {
-	struct mca_quick_charge_info *info =
-		(struct mca_quick_charge_info *)data;
-	struct smart_batt_spec *pbatt_spec = NULL;
-	struct smart_batt_spec_curve
-		curve[MCA_QUICK_CHARGE_MAX_VOLT_STEP_SIZE] = { 0 };
-	int offset = 0;
+	struct mca_quick_charge_info *info = data;
+	struct mca_baa_curve_plan *plan;
+	struct smart_batt_spec spec;
+	struct smart_batt_spec_curve curve;
+	struct mca_quick_charge_temp_para_info *temp;
+	struct mca_baa_curve_entry *entry;
+	size_t offset = 0;
+	int count, i, j, ret = -EINVAL;
 
-	if (!data || !baa_para) {
-		mca_log_err("data or baa_para is NULL\n");
-		return -1;
+	if (!info || !para || ffc < 0 || normal < 0 ||
+	    ffc > 113 || normal > 113 - ffc || (!ffc && !normal))
+		return ERR_PTR(-EINVAL);
+	count = ffc + normal;
+	if (!mca_baa_guard_lock(&info->baa_guard))
+		return ERR_PTR(-EDEADLK);
+	plan = kzalloc(struct_size(plan, entries, count), GFP_KERNEL);
+	if (!plan) {
+		mca_baa_guard_unlock(&info->baa_guard, true);
+		return ERR_PTR(-ENOMEM);
 	}
-
-	for (int i = 0; i < ffc_size + normal_size; i++) {
-		pbatt_spec = (struct smart_batt_spec *)(baa_para + offset);
+	plan->count = count;
+	for (i = 0; i < count; i++) {
+		memcpy(&spec, para + offset, offsetof(struct smart_batt_spec, steps));
 		offset += offsetof(struct smart_batt_spec, steps);
-
-		memset(curve, 0, sizeof(curve));
-		memcpy(curve, baa_para + offset,
-		       pbatt_spec->step_size *
-			       sizeof(struct smart_batt_spec_curve));
-		pbatt_spec->steps = curve;
-		offset += pbatt_spec->step_size *
-			  sizeof(struct smart_batt_spec_curve);
-
-		if (pbatt_spec->t_range.idx < 0 ||
-		    pbatt_spec->t_range.idx >=
-			    info->batt_para[FG_IC_MASTER].temp_para_size) {
-			mca_log_err(
-				"temp_para_size: %d, temp_range.idx: %d is invalid\n",
-				pbatt_spec->t_range.idx >=
-					info->batt_para[FG_IC_MASTER]
-						.temp_para_size,
-				pbatt_spec->t_range.idx);
-		} else {
-			strategy_quickchg_smartchg_baa_update_volt_info(
-				&(info->batt_para[FG_IC_MASTER]
-					  .temp_info[pbatt_spec->t_range.idx]),
-				pbatt_spec);
+		if (!spec.step_size || spec.step_size > 8 || spec.t_range.idx < 0 ||
+		    spec.t_range.idx >= info->batt_para[FG_IC_MASTER].temp_para_size)
+			goto fail;
+		temp = &info->batt_para[FG_IC_MASTER].temp_info[spec.t_range.idx];
+		entry = &plan->entries[i];
+		entry->target = spec.ffc ? &temp->volt_ffc_info : &temp->volt_info;
+		for (j = 0; j < i; j++)
+			if (plan->entries[j].target == entry->target)
+				goto fail;
+		entry->count = spec.step_size;
+		if (entry->target->volt_para_size < 0 ||
+		    (entry->target->volt_para_size && !entry->target->volt_para))
+			goto fail;
+		entry->old_curve = entry->target->volt_para;
+		entry->old_stage = entry->target->stage_para;
+		entry->new_curve = kcalloc(entry->count, sizeof(*entry->new_curve), GFP_KERNEL);
+		if (!entry->new_curve) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+		if (entry->old_stage) {
+			entry->new_stage = kcalloc(entry->count * 2, sizeof(int), GFP_KERNEL);
+			if (!entry->new_stage) {
+				ret = -ENOMEM;
+				goto fail;
+			}
+			memcpy(entry->new_stage, entry->old_stage,
+			       min(entry->count, entry->target->volt_para_size) *
+			       2 * sizeof(int));
+		}
+		for (j = 0; j < entry->count; j++) {
+			memcpy(&curve, para + offset, sizeof(curve));
+			offset += sizeof(curve);
+			entry->new_curve[j].voltage = curve.mv;
+			entry->new_curve[j].current_max = curve.ma_h;
+			entry->new_curve[j].current_min = curve.ma_l;
 		}
 	}
+	return plan;
+fail:
+	strategy_quickchg_smartchg_baa_finish(info, plan, false);
+	return ERR_PTR(ret);
+}
 
+static void strategy_quickchg_smartchg_baa_commit(void *data, void *opaque)
+{
+	struct mca_quick_charge_info *info = data;
+	struct mca_baa_curve_plan *plan = opaque;
+	struct mca_baa_curve_entry *entry;
+	int i, role;
+
+	for (i = 0; i < plan->count; i++) {
+		entry = &plan->entries[i];
+		entry->target->volt_para = entry->new_curve;
+		entry->target->stage_para = entry->new_stage;
+		entry->target->volt_para_size = entry->count;
+		for (role = 0; role < FG_IC_MAX; role++)
+			if (info->proc_data.cur_volt_para[role] == entry->target)
+				info->proc_data.cur_stage[role] = clamp(
+					info->proc_data.cur_stage[role], 0,
+					entry->count * 2 - 1);
+	}
+}
+
+static int strategy_quickchg_smartchg_update_baa_para(void *data, char *para,
+				      int ffc, int normal)
+{
+	void *plan;
+
+	if (!data || !para)
+		return -EINVAL;
+	if (!ffc && !normal)
+		return 0;
+	plan = strategy_quickchg_smartchg_baa_prepare(data, para, ffc, normal);
+	if (IS_ERR(plan))
+		return PTR_ERR(plan);
+	strategy_quickchg_smartchg_baa_commit(data, plan);
+	strategy_quickchg_smartchg_baa_finish(data, plan, true);
 	return 0;
 }
+
 
 static int strategy_quickchg_smartchg_pwr_boost_sts_callback(void *data,
 							     int enable)
@@ -5607,8 +6320,39 @@ static struct mca_smartchg_if_ops g_quickchg_smartchg_if_ops = {
 	.set_fcc = strategy_quickchg_smartchg_set_fcc_callback,
 	.set_soc_limit_sts = strategy_quickchg_smartchg_soc_limit_callback,
 	.update_baa_para = strategy_quickchg_smartchg_update_baa_para,
+	.prepare_baa_para = strategy_quickchg_smartchg_baa_prepare,
+	.commit_baa_para = strategy_quickchg_smartchg_baa_commit,
+	.finish_baa_para = strategy_quickchg_smartchg_baa_finish,
 	.set_pwr_boost_sts = strategy_quickchg_smartchg_pwr_boost_sts_callback,
 };
+
+static void mca_quick_charge_cleanup(struct mca_quick_charge_info *info)
+{
+	struct delayed_work *works[] = {
+		&info->monitor_work,
+		&info->pps_ptf_work,
+		&info->vfc_work,
+		&info->delay_enable_pmic_work,
+	};
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	info->stopping = true;
+	spin_unlock_irqrestore(&info->work_lock, flags);
+	if (info->sysfs_registered)
+		mca_quick_charge_remove_group(info->dev);
+	if (info->reboot_registered)
+		unregister_reboot_notifier(&info->shutdown_notifier);
+	mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_QC, info);
+	mca_charge_if_ops_unregister("quick", info);
+	mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_QUICK_CHARGE, info);
+	for (i = 0; i < ARRAY_SIZE(works); i++)
+		cancel_delayed_work_sync(works[i]);
+	mca_detach_votables(info);
+	mca_vote(info->buck_charge_enable_voter, "cp_chg_done", false, 0);
+	mca_vote(info->buck_input_voter, "cp_chg_done", false, 0);
+}
 
 static int mca_quick_charge_probe(struct platform_device *pdev)
 {
@@ -5661,6 +6405,19 @@ static int mca_quick_charge_probe(struct platform_device *pdev)
 		return -EPROBE_DEFER;
 	}
 
+	info->buck_charge_enable_voter = mca_find_votable("chg_enable");
+	if (!info->buck_charge_enable_voter)
+		return -EPROBE_DEFER;
+
+	spin_lock_init(&info->work_lock);
+	mutex_init(&info->batt_safe_lock);
+	mutex_init(&info->data_lock);
+	INIT_DELAYED_WORK(&info->monitor_work, mca_quick_charge_monitor_work);
+	INIT_DELAYED_WORK(&info->pps_ptf_work, mca_quick_charge_pps_ptf_work);
+	INIT_DELAYED_WORK(&info->vfc_work, mca_quick_charge_vfc_work);
+	INIT_DELAYED_WORK(&info->delay_enable_pmic_work,
+			  mca_quick_charge_delay_enable_pmic_work);
+	mca_baa_guard_init(&info->baa_guard);
 	info->dev = &pdev->dev;
 	platform_set_drvdata(pdev, info);
 	ret = mca_quick_charge_parse_dt(info);
@@ -5668,40 +6425,54 @@ static int mca_quick_charge_probe(struct platform_device *pdev)
 		mca_log_err("parst dts failed, ret: %d\n", ret);
 		if (ret != -1)
 			ret = -EPROBE_DEFER;
-		return ret;
+		goto err_cleanup;
 	}
 	ret = mca_quick_charge_create_voter(info);
-	if (ret)
-		return -EPROBE_DEFER;
+	if (ret) {
+		ret = -EPROBE_DEFER;
+		goto err_cleanup;
+	}
 	mca_quick_charge_init_data(info);
-	mca_quick_charge_create_group(info->dev);
-	mutex_init(&info->data_lock);
+	ret = mca_quick_charge_create_group(info->dev);
+	if (ret)
+		goto err_cleanup;
+	info->sysfs_registered = true;
 
-	INIT_DELAYED_WORK(&info->monitor_work, mca_quick_charge_monitor_work);
-	INIT_DELAYED_WORK(&info->pps_ptf_work, mca_quick_charge_pps_ptf_work);
-	INIT_DELAYED_WORK(&info->vfc_work, mca_quick_charge_vfc_work);
 
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_QUICK_CHARGE,
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_QUICK_CHARGE,
 					mca_quick_charge_process_event,
 					mca_quick_charge_get_status, NULL,
 					info);
+	if (ret)
+		goto err_cleanup;
 	g_strategy_quickchg_if_ops.data = info;
-	mca_charge_if_ops_register(&g_strategy_quickchg_if_ops);
+	ret = mca_charge_if_ops_register(&g_strategy_quickchg_if_ops);
+	if (ret)
+		goto err_cleanup;
 	g_quickchg_smartchg_if_ops.data = info;
-	mca_smartchg_if_ops_register(&g_quickchg_smartchg_if_ops);
+	ret = mca_smartchg_if_ops_register(&g_quickchg_smartchg_if_ops);
+	if (ret)
+		goto err_cleanup;
 	info->shutdown_notifier.notifier_call = mca_quick_charge_shutdown;
 	info->shutdown_notifier.priority = 255;
 	ret = register_reboot_notifier(&info->shutdown_notifier);
 	if (ret < 0)
-		mca_log_err("register reboot notify failed\n");
+		goto err_cleanup;
+	info->reboot_registered = true;
 	mca_log_err("probe end\n");
 
 	return 0;
+
+err_cleanup:
+	mca_quick_charge_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
+	return ret;
 }
 
 static int mca_quick_charge_remove(struct platform_device *pdev)
 {
-	mca_quick_charge_remove_group(&pdev->dev);
+	mca_quick_charge_cleanup(platform_get_drvdata(pdev));
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

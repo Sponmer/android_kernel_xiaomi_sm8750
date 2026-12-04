@@ -42,12 +42,14 @@
 #include <mca/protocol/protocol_class.h>
 #include <mca/protocol/protocol_pd_class.h>
 #include "inc/mca_strategy_buckchg.h"
+#include "../../mca_common/mca_charge_if_lifecycle.h"
+#include "../../mca_common/mca_voter_lifecycle.h"
 #include <mca/strategy/strategy_fg_class.h>
 #include <mca/strategy/strategy_wireless_class.h>
 #include <mca/strategy/strategy_soc_limit_stepper.h>
 #include <mca/smartchg/smart_chg_class.h>
 #include <mca/common/mca_hwid.h>
-//#include "hwid.h"
+#include "hwid.h"
 #include <linux/types.h>
 #include <linux/jiffies.h>
 #include <linux/time.h>
@@ -92,6 +94,29 @@
 #define BASE_FLIP_SW_CV_ITERM_DELTA 299
 #define BASE_FLIP_SW_CV_OV_MAX_STEP 5
 
+enum charging_work_queue {
+	WORK_SYSTEM,
+	WORK_MCA,
+	WORK_MCA_MOD,
+};
+
+static bool buck_queue(struct strategy_buckchg_dev *info, struct delayed_work *work,
+		       unsigned long delay, enum charging_work_queue queue)
+{
+	unsigned long flags;
+	bool queued = false;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	if (!info->stopping) {
+		if (queue == WORK_MCA)
+			queued = mca_queue_delayed_work(work, delay);
+		else
+			queued = schedule_delayed_work(work, delay);
+	}
+	spin_unlock_irqrestore(&info->work_lock, flags);
+	return queued;
+}
+
 static void strategy_buckchg_set_charge_volt(struct strategy_buckchg_dev *info,
 					     int target_volt);
 static void strategy_buck_update_req_volt(struct strategy_buckchg_dev *info);
@@ -102,8 +127,6 @@ static int
 strategy_buckchg_check_charger_change(struct strategy_buckchg_dev *info);
 static void strategy_buckchg_sw_cv_start(struct strategy_buckchg_dev *info);
 static void strategy_buckchg_sw_cv_stop(struct strategy_buckchg_dev *info);
-
-static struct strategy_buckchg_dev *g_buckchg_info;
 
 static int
 strategy_class_buckchg_ops_set_input_volt(struct strategy_buckchg_dev *info,
@@ -239,6 +262,10 @@ static void strategy_buckchg_parse_dt(struct strategy_buckchg_dev *info)
 			  &info->curr_terminate_compensation, 0);
 	mca_parse_dts_u32(info->dev->of_node, "ffc_terminated_by_cp",
 			  &info->ffc_terminated_by_cp, 0);
+	mca_parse_dts_u32(info->dev->of_node, "support_pps_100w",
+			  &info->support_pps_100w, 0);
+	mca_parse_dts_u32(info->dev->of_node, "drop_fv_cycle",
+			  &info->drop_fv_cycle, 0);
 	mca_parse_dts_u32(info->dev->of_node, "pmic_fv_compensation",
 			  &info->pmic_fv_compensation, 0);
 	mca_parse_dts_u32(info->dev->of_node, "pmic_fv_compensation_cold",
@@ -812,7 +839,8 @@ static void strategy_buckchg_start_charging(struct strategy_buckchg_dev *info)
 	strategy_buck_update_req_volt(info);
 	cancel_delayed_work_sync(&info->monitor_work);
 	strategy_class_buckchg_ops_adc_enable(info, true);
-	schedule_delayed_work(&info->monitor_work, 0);
+	buck_queue(info, &info->monitor_work,
+		   0, WORK_SYSTEM);
 }
 
 static void
@@ -1016,8 +1044,8 @@ strategy_buckchg_process_type_change(int value,
 		if (!info->verify_process_end && (u64)ts.tv_sec > 60) {
 			mca_vote(info->input_limit_voter, "icl_limit", true,
 				 STATEGY_INPUT_DEFAULT_VALUE);
-			schedule_delayed_work(&info->check_pd_secret_work,
-					      msecs_to_jiffies(10000));
+			buck_queue(info, &info->check_pd_secret_work,
+				   msecs_to_jiffies(10000), WORK_SYSTEM);
 		}
 	} else {
 		mca_vote(info->input_limit_voter, "icl_limit", false,
@@ -1080,8 +1108,8 @@ strategy_buckchg_process_soc_limit_change_more(int enable,
 			 soc_limit_stepper_table[cur_step].icl_value);
 		if (cur_step != 10) {
 			mca_vote(info->chg_enable_voter, "soc_limit", false, 0);
-			schedule_delayed_work(&info->soc_limit_stepper_work,
-					      msecs_to_jiffies(1000));
+			buck_queue(info, &info->soc_limit_stepper_work,
+				   msecs_to_jiffies(1000), WORK_SYSTEM);
 		} else {
 			mca_vote(info->chg_enable_voter, "soc_limit", true, 0);
 		}
@@ -1150,8 +1178,8 @@ strategy_buckchg_process_csd_pulse(int value, struct strategy_buckchg_dev *info)
 	if (value == 1 || value == 2) {
 		mca_vote(info->charge_limit_voter, "csd_pulse", true, 1500);
 		info->csd_flag = true;
-		schedule_delayed_work(&info->csd_pulse_process_work,
-				      msecs_to_jiffies(75000));
+		buck_queue(info, &info->csd_pulse_process_work,
+			   msecs_to_jiffies(75000), WORK_SYSTEM);
 	} else if (value == 3) {
 		mca_vote(info->charge_limit_voter, "csd_pulse", true, 1500);
 	} else if (value == 0) {
@@ -1242,9 +1270,8 @@ strategy_buckchg_cp_revert_handler(int auth_pos,
 	}
 
 	if ((last_otg_present != otg_present) && otg_present)
-		schedule_delayed_work(
-			&info->source_status_monitor_work,
-			msecs_to_jiffies(SOURCE_STATUS_MONITOR_INTERVAL));
+		buck_queue(info, &info->source_status_monitor_work,
+			   msecs_to_jiffies(SOURCE_STATUS_MONITOR_INTERVAL), WORK_SYSTEM);
 	else if ((last_otg_present != otg_present) && !otg_present)
 		cancel_delayed_work_sync(&info->source_status_monitor_work);
 
@@ -1375,6 +1402,11 @@ static int strategy_buckchg_process_event(int event, int value, void *data)
 
 	mca_log_info("receive event %d, value %d\n", event, value);
 	switch (event) {
+	case MCA_EVENT_BATT_EMERG:
+		WRITE_ONCE(info->batt_emerg, 1);
+		mca_vote(info->input_voltage_voter, "batt_emerg", true, 0);
+		mca_vote(info->input_limit_voter, "batt_emerg", true, 500);
+		break;
 	case MCA_EVENT_PMIC_INIT_DONE:
 		strategy_buckchg_process_pmic_init_done(info);
 		break;
@@ -1525,6 +1557,22 @@ static int strategy_buckchg_process_event(int event, int value, void *data)
 	return 0;
 }
 
+static bool strategy_buckchg_is_support_pps_100w(struct strategy_buckchg_dev *info)
+{
+	const struct mca_hwid *hwid;
+
+	if (info->is_eu_model || info->support_pps_100w == 3)
+		return true;
+	hwid = mca_get_hwid_info();
+	if (!hwid)
+		return false;
+	if (info->support_pps_100w == 1)
+		return hwid->country_version == CountryCN;
+	if (info->support_pps_100w == 2)
+		return hwid->country_version != CountryCN;
+	return false;
+}
+
 static int strategy_buckchg_get_status(int status, void *value, void *data)
 {
 	struct strategy_buckchg_dev *info = (struct strategy_buckchg_dev *)data;
@@ -1534,6 +1582,9 @@ static int strategy_buckchg_get_status(int status, void *value, void *data)
 		return -1;
 
 	switch (status) {
+	case STRATEGY_STATUS_TYPE_SUPPORT_PPS_100W:
+		*(int *)value = strategy_buckchg_is_support_pps_100w(info);
+		break;
 	case STRATEGY_STATUS_TYPE_ONLINE:
 		platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER,
 						      cur_val);
@@ -2267,7 +2318,8 @@ strategy_buckchg_enable_fast_charge_mode(struct strategy_buckchg_dev *info,
 
 		if (soc < FFC_START_BATT_SOC_THR && !fastcharge_mode &&
 		    batt_temp >= info->ffc_temp_low &&
-		    batt_temp <= info->ffc_temp_high && info->batt_auth) {
+		    batt_temp <= info->ffc_temp_high && info->batt_auth &&
+		    info->drop_fv_cycle > 0) {
 			strategy_class_fg_set_fastcharge(true);
 			mca_log_info("buck charger enable fast charge mode\n");
 		} else if (batt_temp < info->ffc_temp_low ||
@@ -2638,7 +2690,8 @@ qc_status:
 		interval = CHARGE_MONITOR_WORK_FAST_INTERVAL;
 
 out:
-	schedule_delayed_work(&info->monitor_work, msecs_to_jiffies(interval));
+	buck_queue(info, &info->monitor_work,
+		   msecs_to_jiffies(interval), WORK_SYSTEM);
 }
 
 static void strategy_buckchg_base_flip_sw_cv_workfunc(struct work_struct *work)
@@ -2720,8 +2773,8 @@ static void strategy_buckchg_base_flip_sw_cv_workfunc(struct work_struct *work)
 			MAIN_BUCK_CHARGER, actual_vterm - steps * fv_step);
 	}
 
-	mca_queue_delayed_work(&info->base_flip_sw_cv_work,
-			       msecs_to_jiffies(interval));
+	buck_queue(info, &info->base_flip_sw_cv_work,
+		   msecs_to_jiffies(interval), WORK_MCA);
 }
 
 static void strategy_buckchg_sw_cv_start(struct strategy_buckchg_dev *info)
@@ -2833,7 +2886,8 @@ static void strategy_buckchg_sw_cv_workfunc(struct work_struct *work)
 				vterm + fv_comp - 2 * info->sw_cv_fv_step);
 	}
 
-	mca_queue_delayed_work(&info->sw_cv_work, msecs_to_jiffies(interval));
+	buck_queue(info, &info->sw_cv_work,
+		   msecs_to_jiffies(interval), WORK_MCA);
 }
 
 static int
@@ -2950,8 +3004,8 @@ static void strategy_wls_revchg_monitor_workfunc(struct work_struct *work)
 				 true, CHARGE_WLS_REVCHG_INPUT_QC2);
 			info->rev_icl_for_qc2 = true;
 		}
-		schedule_delayed_work(&info->wls_revchg_monitor_work,
-				      msecs_to_jiffies(interval));
+		buck_queue(info, &info->wls_revchg_monitor_work,
+			   msecs_to_jiffies(interval), WORK_SYSTEM);
 		return;
 	}
 
@@ -2969,8 +3023,8 @@ static void strategy_csd_pulse_process_workfunc(struct work_struct *work)
 		mca_vote(info->chg_enable_voter, "csd_pulse", true,
 			 STATEGY_CHARGE_DISENABLE);
 		info->csd_flag = false;
-		schedule_delayed_work(&info->csd_pulse_process_work,
-				      msecs_to_jiffies(75000));
+		buck_queue(info, &info->csd_pulse_process_work,
+			   msecs_to_jiffies(75000), WORK_SYSTEM);
 		mca_log_info("vote fcc and discharge logic\n");
 	} else {
 		mca_vote(info->chg_enable_voter, "csd_pulse", false,
@@ -3057,10 +3111,9 @@ commit:
 	info->source_boost_status = eligible;
 
 reschedule:
-	schedule_delayed_work(
-		&info->source_status_monitor_work,
-		msecs_to_jiffies((info->support_revchg_screenon && eligible) ?
-					 250 : 1250));
+	buck_queue(info, &info->source_status_monitor_work,
+		   msecs_to_jiffies((info->support_revchg_screenon && eligible) ? 250 : 1250),
+		   WORK_SYSTEM);
 }
 
 static void strategy_buckchg_check_pdsecret_workfunc(struct work_struct *work)
@@ -3401,6 +3454,38 @@ static struct mca_smartchg_if_ops g_buck_smartchg_if_ops = {
 	.set_fcc = strategy_buckchg_smartchg_set_fcc_callback,
 };
 
+static void strategy_buckchg_cleanup(struct strategy_buckchg_dev *info)
+{
+	struct delayed_work *works[] = {
+		&info->monitor_work,
+		&info->sw_cv_work,
+		&info->base_flip_sw_cv_work,
+		&info->wls_revchg_monitor_work,
+		&info->csd_pulse_process_work,
+		&info->source_status_monitor_work,
+		&info->check_pd_secret_work,
+		&info->rerun_handle_pd_auth_work,
+		&info->soc_limit_stepper_work,
+	};
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	info->stopping = true;
+	spin_unlock_irqrestore(&info->work_lock, flags);
+	if (info->thermal_registered)
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_THERMAL_TEMP,
+						  &info->thermal_board_nb);
+	if (info->panel_registered)
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_PANEL, &info->panel_nb);
+	mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_BUCK, info);
+	mca_charge_if_ops_unregister("buck", info);
+	mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_BUCK_CHARGE, info);
+	for (i = 0; i < ARRAY_SIZE(works); i++)
+		cancel_delayed_work_sync(works[i]);
+	mca_detach_votables(info);
+}
+
 static int strategy_buckchg_class_probe(struct platform_device *pdev)
 {
 	struct strategy_buckchg_dev *info;
@@ -3412,19 +3497,8 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	info->dev = &pdev->dev;
-	strategy_buckchg_parse_dt(info);
-	ret = strategy_buckchg_init_voter(info);
-	if (ret) {
-		mca_log_err("init voter err\n");
-		return -1;
-	}
-
-	mca_vote(info->input_voltage_voter, "batt_auth", true, 0);
-	mca_vote(info->charge_limit_voter, "batt_auth", true,
-		 info->chg_batt_auth_failed);
-	info->proc_data.voltage = STATEGY_CHARGE_VBUS_5V;
-	info->hvdcp_allow_flag = 0;
-	info->vbat_ov_count = 0;
+	platform_set_drvdata(pdev, info);
+	spin_lock_init(&info->work_lock);
 	INIT_DELAYED_WORK(&info->monitor_work,
 			  strategy_buckchg_monitor_workfunc);
 	INIT_DELAYED_WORK(&info->sw_cv_work, strategy_buckchg_sw_cv_workfunc);
@@ -3442,20 +3516,46 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
 			  strategy_rerun_handle_pd_auth_workfunc);
 	INIT_DELAYED_WORK(&info->soc_limit_stepper_work,
 			  strategy_buckchg_soc_limit_stepper_workfunc);
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+	strategy_buckchg_parse_dt(info);
+	ret = strategy_buckchg_init_voter(info);
+	if (ret) {
+		mca_log_err("init voter err\n");
+		ret = -1;
+		goto err_cleanup;
+	}
+
+	mca_vote(info->input_voltage_voter, "batt_auth", true, 0);
+	mca_vote(info->charge_limit_voter, "batt_auth", true,
+		 info->chg_batt_auth_failed);
+	info->proc_data.voltage = STATEGY_CHARGE_VBUS_5V;
+	info->hvdcp_allow_flag = 0;
+	info->vbat_ov_count = 0;
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 					strategy_buckchg_process_event,
 					strategy_buckchg_get_status,
 					strategy_buckchg_set_config, info);
+	if (ret)
+		goto err_cleanup;
 	g_strategy_buckchg_if_ops.data = info;
-	(void)mca_charge_if_ops_register(&g_strategy_buckchg_if_ops);
+	ret = mca_charge_if_ops_register(&g_strategy_buckchg_if_ops);
+	if (ret)
+		goto err_cleanup;
 	g_buck_smartchg_if_ops.data = info;
-	(void)mca_smartchg_if_ops_register(&g_buck_smartchg_if_ops);
+	ret = mca_smartchg_if_ops_register(&g_buck_smartchg_if_ops);
+	if (ret)
+		goto err_cleanup;
 	info->thermal_board_nb.notifier_call =
 		strategy_buckchg_thermal_notifier_cb;
-	mca_event_block_notify_register(MCA_EVENT_TYPE_THERMAL_TEMP,
-					&info->thermal_board_nb);
+	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_THERMAL_TEMP,
+					      &info->thermal_board_nb);
+	if (ret)
+		goto err_cleanup;
+	info->thermal_registered = true;
 	info->panel_nb.notifier_call = strategy_buckchg_panel_notifier_cb;
-	mca_event_block_notify_register(MCA_EVENT_TYPE_PANEL, &info->panel_nb);
+	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_PANEL, &info->panel_nb);
+	if (ret)
+		goto err_cleanup;
+	info->panel_registered = true;
 
 	platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, &online);
 	if (online) {
@@ -3464,16 +3564,22 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
 				       MCA_EVENT_USB_CONNECT, NULL);
 	}
 
-	g_buckchg_info = info;
 	mca_log_err("androidboot.mode=%d\n", mca_log_get_charge_boot_mode());
 
 	info->strategy_init_done = 1;
 	mca_log_err("probe success\n");
 	return 0;
+
+err_cleanup:
+	strategy_buckchg_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
+	return ret;
 }
 
 static int strategy_buckchg_class_remove(struct platform_device *pdev)
 {
+	strategy_buckchg_cleanup(platform_get_drvdata(pdev));
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

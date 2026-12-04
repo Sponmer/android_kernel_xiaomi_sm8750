@@ -212,6 +212,8 @@ struct smart_charge_info {
 	int map_flag;
 	int pulse_mode;
 	int support_csd;
+	/* CSD 2.0 metadata is not an alias for the implemented CSD 1.0 policy. */
+	u32 support_csd_2p0;
 	int plugin_rsoc;
 	int night_enable_rsoc;
 	union SMART_CHG_MIEVENT ignore_upload;

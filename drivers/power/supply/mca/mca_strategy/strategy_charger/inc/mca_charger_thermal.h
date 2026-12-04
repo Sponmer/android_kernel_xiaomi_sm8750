@@ -19,6 +19,9 @@
 #ifndef __MCA_CHARGER_THERMAL_H__
 #define __MCA_CHARGER_THERMAL_H__
 
+#include <linux/spinlock.h>
+#include <mca/smartchg/smart_chg_class.h>
+
 enum mca_thermal_sysfs_attr_ele {
 	MCA_THERMAL_WIRED_CHG_CURR = 0,
 	MCA_THERMAL_WIRED_CHG_CURR2,
@@ -100,6 +103,8 @@ struct mca_thermal_ctrl_info {
 	int wired_thermal_remove;
 	int wls_thermal_remove;
 	int wls_flip_thermal_remove;
+	bool limit_removed;
+	bool flip_removed;
 };
 
 struct mca_buck_jeita_smartchg_data {
@@ -124,6 +129,15 @@ struct mca_sic_data sic_init_list[POWER_MAX_LIST] = {
 
 struct mca_thermal_info {
 	struct device *dev;
+	struct mca_baa_guard state_guard;
+	/* Serializes stopping with voter-retry queue production. */
+	spinlock_t work_lock;
+	bool stopping;
+	bool published;
+	bool sysfs_registered;
+	bool smart_registered;
+	bool strategy_registered;
+	bool log_registered;
 	struct thermal_cooling_device *tcd;
 	struct delayed_work init_voter_work;
 	int support_wireless;

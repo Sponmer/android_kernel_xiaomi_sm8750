@@ -21,8 +21,12 @@
 #include <linux/device.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/mutex.h>
+#include <linux/srcu.h>
 #include <mca/platform/platform_fg_ic_ops.h>
 #include <mca/common/mca_log.h>
+
+#include "mca_fg_lifecycle.h"
 
 #define platform_fg_ops_invalid(data, name) \
 	(!data || !data->ops || !data->ops->name)
@@ -31,32 +35,68 @@ struct fuelguage_info {
 	void *data;
 	struct fuelguage_ic_ops *ops;
 };
-static struct fuelguage_info g_fg_ic_ops[FG_IC_MAX];
+
+static DEFINE_MUTEX(fg_ops_lock);
+DEFINE_STATIC_SRCU(fg_ops_srcu);
+static struct fuelguage_info fg_ops_banks[FG_IC_MAX][2];
+static struct fuelguage_info __rcu *fg_ops_active[FG_IC_MAX];
+static unsigned int fg_ops_bank[FG_IC_MAX];
 
 static inline struct fuelguage_info *
 platform_get_fg_ic_ops(unsigned int ic_role)
 {
-	if (ic_role >= FG_IC_MAX || g_fg_ic_ops[ic_role].ops == NULL)
+	if (ic_role >= FG_IC_MAX)
 		return NULL;
-
-	return &g_fg_ic_ops[ic_role];
+	return srcu_dereference(fg_ops_active[ic_role], &fg_ops_srcu);
 }
 
 int platform_fg_ic_ops_register(unsigned int ic_role, void *data,
 				struct fuelguage_ic_ops *platform_fg_ops)
 {
-	if (ic_role >= FG_IC_MAX || data == NULL || platform_fg_ops == NULL)
+	struct fuelguage_info *next;
+	unsigned int bank;
+
+	if (ic_role >= FG_IC_MAX || !data || !platform_fg_ops)
 		return -EOPNOTSUPP;
-
-	g_fg_ic_ops[ic_role].data = data;
-	g_fg_ic_ops[ic_role].ops = platform_fg_ops;
-
+	mutex_lock(&fg_ops_lock);
+	bank = fg_ops_bank[ic_role] ^ 1;
+	next = &fg_ops_banks[ic_role][bank];
+	next->data = data;
+	next->ops = platform_fg_ops;
+	rcu_assign_pointer(fg_ops_active[ic_role], next);
+	fg_ops_bank[ic_role] = bank;
+	synchronize_srcu(&fg_ops_srcu);
+	mutex_unlock(&fg_ops_lock);
 	return 0;
 }
 EXPORT_SYMBOL(platform_fg_ic_ops_register);
 
+int platform_fg_ic_ops_unregister(unsigned int ic_role, void *data)
+{
+	struct fuelguage_info *old;
+	int ret = 0;
+
+	if (ic_role >= FG_IC_MAX || !data)
+		return -EINVAL;
+	mutex_lock(&fg_ops_lock);
+	old = rcu_dereference_protected(fg_ops_active[ic_role],
+					lockdep_is_held(&fg_ops_lock));
+	if (!old || old->data != data) {
+		ret = -ENOENT;
+		goto out;
+	}
+	rcu_assign_pointer(fg_ops_active[ic_role], NULL);
+	synchronize_srcu(&fg_ops_srcu);
+out:
+	mutex_unlock(&fg_ops_lock);
+	return ret;
+}
+EXPORT_SYMBOL(platform_fg_ic_ops_unregister);
+
 int platform_fg_ops_probe_ok(unsigned int ic_role, bool *ok)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_probe_ok))
@@ -68,6 +108,8 @@ EXPORT_SYMBOL(platform_fg_ops_probe_ok);
 
 int platform_fg_ops_get_batt_info(unsigned int ic_role, void *info)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_batt_info))
@@ -79,6 +121,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_batt_info);
 
 int platform_fg_ops_get_soc(unsigned int ic_role)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_soc))
@@ -90,6 +134,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_soc);
 
 int platform_fg_ops_get_rsoc(unsigned int ic_role, int *rsoc)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_rsoc))
@@ -101,6 +147,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_rsoc);
 
 int platform_fg_ops_get_curr(unsigned int ic_role, int *curr)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_curr))
@@ -112,6 +160,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_curr);
 
 int platform_fg_ops_set_verify_digest(unsigned int ic_role, char *buf)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_verify_digest))
@@ -123,6 +173,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_verify_digest);
 
 int platform_fg_ops_get_verify_digest(unsigned int ic_role, char *buf)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_verify_digest))
@@ -134,6 +186,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_verify_digest);
 
 int platform_fg_ops_set_authentic(unsigned int ic_role, int value)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_authentic))
@@ -145,6 +199,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_authentic);
 
 int platform_fg_ops_get_authentic(unsigned int ic_role, int *value)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_authentic))
@@ -156,6 +212,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_authentic);
 
 int platform_fg_ops_get_error_state(unsigned int ic_role, bool *error)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_error_state))
@@ -167,6 +225,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_error_state);
 
 int platform_fg_ops_get_volt(unsigned int ic_role, int *volt)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_volt))
@@ -178,6 +238,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_volt);
 
 int platform_fg_ops_set_temp(unsigned int ic_role, int temp)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_temp))
@@ -189,6 +251,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_temp);
 
 int platform_fg_ops_get_temp(unsigned int ic_role, int *temp)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_temp))
@@ -200,6 +264,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_temp);
 
 int platform_fg_ops_set_iterm(unsigned int ic_role, int curr)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_iterm))
@@ -211,6 +277,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_iterm);
 
 int platform_fg_ops_get_charge_status(unsigned int ic_role)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_charge_status))
@@ -222,6 +290,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_charge_status);
 
 int platform_fg_ops_get_rm(unsigned int ic_role, int *rm)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_rm))
@@ -233,6 +303,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_rm);
 
 int platform_fg_ops_get_isc_alert_level(unsigned int ic_role, int *level)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_isc_alert_level))
@@ -245,6 +317,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_isc_alert_level);
 
 int platform_fg_ops_get_soa_alert_level(unsigned int ic_role, int *level)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_soa_alert_level))
@@ -257,6 +331,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_soa_alert_level);
 
 int platform_fg_ops_get_fastcharge(unsigned int ic_role, int *ffc)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_fastcharge))
@@ -268,6 +344,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_fastcharge);
 
 int platform_fg_ops_set_fastcharge(unsigned int ic_role, bool en)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_fastcharge))
@@ -279,6 +357,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_fastcharge);
 
 int platform_fg_ops_set_dynamic_fv(unsigned int ic_role, int fv)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_dynamic_fv))
@@ -290,6 +370,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_dynamic_fv);
 
 int platform_fg_ops_get_chg_vol(unsigned int ic_role, int *volt)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_chg_vol))
@@ -301,6 +383,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_chg_vol);
 
 int platform_fg_ops_get_chip_ok(unsigned int ic_role, int *ok)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_chip_ok))
@@ -312,6 +396,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_chip_ok);
 
 int platform_fg_ops_get_cyclecount(unsigned int ic_role, int *cc)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_cyclecount))
@@ -323,6 +409,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_cyclecount);
 
 int platform_fg_ops_get_tte(unsigned int ic_role, int *tte)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_tte))
@@ -334,6 +422,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_tte);
 
 int platform_fg_ops_get_ttf(unsigned int ic_role, int *ttf)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_ttf))
@@ -345,6 +435,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_ttf);
 
 int platform_fg_ops_get_fcc(unsigned int ic_role, int *fcc)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_fcc))
@@ -356,6 +448,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_fcc);
 
 int platform_fg_ops_get_full_design(unsigned int ic_role, int *dc)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_full_design))
@@ -367,6 +461,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_full_design);
 
 int platform_fg_ops_get_decimal_rate(unsigned int ic_role, int *rate)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_decimal_rate))
@@ -378,6 +474,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_decimal_rate);
 
 int platform_fg_ops_get_decimal(unsigned int ic_role, int *decimal)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_decimal))
@@ -389,6 +487,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_decimal);
 
 int platform_fg_ops_get_soh(unsigned int ic_role, int *soh)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_soh))
@@ -400,6 +500,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_soh);
 
 int platform_fg_ops_get_temp_max(unsigned int ic_role, int *temp_max)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_temp_max))
@@ -411,6 +513,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_temp_max);
 
 int platform_fg_ops_get_time_ot(unsigned int ic_role, int *time_ot)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_time_ot))
@@ -422,6 +526,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_time_ot);
 
 int platform_fg_ops_get_batt_cell_info(unsigned int ic_role, const char **name)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_batt_cell_info))
@@ -433,6 +539,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_batt_cell_info);
 
 int platform_fg_ops_get_cutoff_voltage(unsigned int ic_role, int *volt)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_cutoff_voltage))
@@ -444,6 +552,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_cutoff_voltage);
 
 int platform_fg_ops_set_cutoff_voltage(unsigned int ic_role, int value)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_cutoff_voltage))
@@ -455,6 +565,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_cutoff_voltage);
 
 int platform_fg_ops_get_dod_count(unsigned int ic_role)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_dod_count))
@@ -466,6 +578,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_dod_count);
 
 int platform_fg_ops_get_count_level1(unsigned int ic_role, int *count)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_count_level1))
@@ -477,6 +591,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_count_level1);
 
 int platform_fg_ops_get_count_level2(unsigned int ic_role, int *count)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_count_level1))
@@ -488,6 +604,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_count_level2);
 
 int platform_fg_ops_get_count_level3(unsigned int ic_role, int *count)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_count_level3))
@@ -499,6 +617,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_count_level3);
 
 int platform_fg_ops_get_count_lowtemp(unsigned int ic_role, int *count)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_count_lowtemp))
@@ -510,6 +630,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_count_lowtemp);
 
 int platform_fg_ops_set_clear_count_data(unsigned int ic_role)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_clear_count_data))
@@ -521,6 +643,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_clear_count_data);
 
 int platform_fg_ops_get_adapt_power(unsigned int ic_role, int *adapt_power)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_adapt_power))
@@ -533,6 +657,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_adapt_power);
 
 int platform_fg_ops_get_aged_flag(unsigned int ic_role, int *flag)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_aged_flag))
@@ -544,6 +670,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_aged_flag);
 
 int platform_fg_ops_get_raw_soc(unsigned int ic_role, int *raw_soc)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_raw_soc))
@@ -556,6 +684,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_raw_soc);
 int platform_fg_ops_get_real_supplement_energy(unsigned int ic_role,
 					       int *supplement_energy)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info,
@@ -569,6 +699,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_real_supplement_energy);
 
 int platform_fg_ops_get_calibration_ffc_iterm(unsigned int ic_role, int *iterm)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_calibration_ffc_iterm))
@@ -582,6 +714,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_calibration_ffc_iterm);
 int platform_fg_ops_get_calibration_charge_energy(unsigned int ic_role,
 						  int *charge_energy)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info,
@@ -595,6 +729,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_calibration_charge_energy);
 
 void platform_fg_ops_fl4p0_enable_check(unsigned int ic_role)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_fl4p0_enable_check))
@@ -606,6 +742,8 @@ EXPORT_SYMBOL(platform_fg_ops_fl4p0_enable_check);
 
 void platform_fg_ops_update_fw(unsigned int ic_role)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_update_fw))
@@ -617,6 +755,8 @@ EXPORT_SYMBOL(platform_fg_ops_update_fw);
 
 int platform_fg_ops_get_device_name(unsigned int ic_role, const char **name)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_device_name))
@@ -628,6 +768,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_device_name);
 
 int platform_fg_ops_get_temp_min(unsigned int ic_role, int *temp_min)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_temp_min))
@@ -639,6 +781,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_temp_min);
 
 void platform_fg_ops_set_force_report_full(unsigned int ic_role)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_force_report_full))
@@ -650,6 +794,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_force_report_full);
 
 int platform_fg_ops_get_fc(unsigned int ic_role, bool *fc)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_fc))
@@ -661,6 +807,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_fc);
 
 int platform_fg_ops_set_co(unsigned int ic_role, bool value)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_co))
@@ -672,6 +820,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_co);
 
 void platform_fg_ops_get_ui_soh(unsigned int ic_role, int *ui_soh)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_ui_soh))
@@ -683,6 +833,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_ui_soh);
 
 unsigned long platform_fg_ops_get_calc_rvalue(unsigned int ic_role)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_calc_rvalue))
@@ -694,6 +846,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_calc_rvalue);
 
 int platform_fg_ops_get_pack_vendor(unsigned int ic_role, int *vendor)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_pack_vendor))
@@ -705,6 +859,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_pack_vendor);
 
 int platform_fg_ops_get_original_temp(unsigned int ic_role, int *temp)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_original_temp))
@@ -716,6 +872,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_original_temp);
 
 int platform_fg_ops_get_average_current(unsigned int ic_role, int *curr)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_average_current))
@@ -727,6 +885,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_average_current);
 
 int platform_fg_ops_get_ota_update_flag(unsigned int ic_role, int *flag)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_ota_update_flag))
@@ -738,6 +898,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_ota_update_flag);
 
 int platform_fg_ops_ota_update_check(unsigned int ic_role)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_ota_update_check))
@@ -749,6 +911,8 @@ EXPORT_SYMBOL(platform_fg_ops_ota_update_check);
 
 int platform_fg_ops_get_batt_abnormal_info_checked(unsigned int ic_role, int *info)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_batt_abnormal_info))
@@ -766,6 +930,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_batt_abnormal_info);
 
 int platform_fg_ops_get_first_usage_date(unsigned int ic_role, u8 *buf)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_first_usage_date))
@@ -777,6 +943,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_first_usage_date);
 
 int platform_fg_ops_get_manufacturing_date(unsigned int ic_role, u8 *buf)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_manufacturing_date))
@@ -790,6 +958,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_manufacturing_date);
 void platform_fg_ops_set_first_usage_date(unsigned int ic_role,
 					  const char *date)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_set_first_usage_date))
@@ -801,6 +971,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_first_usage_date);
 
 void platform_fg_ops_qbg_send_chg_data(unsigned int ic_role)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_qbg_send_chg_data))
@@ -823,6 +995,8 @@ MODULE_LICENSE("GPL v2");
 
 int platform_fg_ops_get_csd_flag(unsigned int ic_role, int *flag)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_csd_flag))
@@ -834,6 +1008,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_csd_flag);
 
 int platform_fg_ops_get_batt_qmax(unsigned int ic_role, int *qmax)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_batt_qmax))
@@ -845,6 +1021,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_batt_qmax);
 
 int platform_fg_ops_get_fcc_default(unsigned int ic_role, bool *enabled)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (platform_fg_ops_invalid(temp_info, fg_ic_get_fcc_default))
@@ -856,6 +1034,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_fcc_default);
 
 int platform_fg_ops_get_fg_vendor(unsigned int ic_role, int *vendor)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (!vendor)
@@ -869,6 +1049,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_fg_vendor);
 
 int platform_fg_ops_get_batt_sn(unsigned int ic_role, u8 *sn)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (!sn)
@@ -882,6 +1064,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_batt_sn);
 
 int platform_fg_ops_get_iaver(unsigned int ic_role, int *curr)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (!curr)
@@ -895,6 +1079,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_iaver);
 
 int platform_fg_ops_get_vsiloss(unsigned int ic_role, int *loss)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (!loss)
@@ -908,6 +1094,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_vsiloss);
 
 int platform_fg_ops_get_fast_mode_times(unsigned int ic_role, int *times)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (!times)
@@ -921,6 +1109,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_fast_mode_times);
 
 int platform_fg_ops_get_cc_coulomb_integral(unsigned int ic_role, int *integral)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (!integral)
@@ -934,6 +1124,8 @@ EXPORT_SYMBOL(platform_fg_ops_get_cc_coulomb_integral);
 
 int platform_fg_ops_set_fast_mode_times(unsigned int ic_role, int times)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (times < 0 || times > U16_MAX)
@@ -946,6 +1138,8 @@ EXPORT_SYMBOL(platform_fg_ops_set_fast_mode_times);
 
 int platform_fg_ops_get_co_status(unsigned int ic_role, int *co)
 {
+	guard(srcu)(&fg_ops_srcu);
+
 	struct fuelguage_info *temp_info = platform_get_fg_ic_ops(ic_role);
 
 	if (!co)

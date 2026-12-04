@@ -353,13 +353,23 @@ static int mca_ibat_ocp_mon_probe(struct platform_device *pdev)
 			  mca_ibat_ocp_monitor_workfunc);
 	schedule_delayed_work(&info->monitor_ibat_ocp_work,
 			      msecs_to_jiffies(NORMAL_HEARTBEAT_TIMER_MS));
-	ibat_ocp_mon_sysfs_create_group(info->dev);
+	ret = ibat_ocp_mon_sysfs_create_group(info->dev);
+	if (ret) {
+		cancel_delayed_work_sync(&info->monitor_ibat_ocp_work);
+		return ret;
+	}
 	mca_log_err("%s success\n", __func__);
 	return 0;
 }
 
 static int mca_ibat_ocp_mon_remove(struct platform_device *pdev)
 {
+	struct mca_ibat_ocp_mon_dev *info = platform_get_drvdata(pdev);
+
+	mca_sysfs_remove_link_group(SYSFS_DEV_5, "ibat_ocp", info->dev,
+				    &ibat_ocp_sysfs_attr_group);
+	cancel_delayed_work_sync(&info->monitor_ibat_ocp_work);
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

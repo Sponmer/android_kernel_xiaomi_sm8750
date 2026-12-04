@@ -20,6 +20,8 @@
 #include <linux/version.h>
 #include <linux/srcu.h>
 
+#include "mca_sysfs_lifecycle.h"
+
 #define MCA_SYSFS_DEFAULT_DEV_NUM 5
 
 #define MCA_DBG_ROOT_DIR "charger_debug"
@@ -263,7 +265,7 @@ int mca_sysfs_create_files(const char *dev_name,
 	struct device *dev;
 	int idx, ret = -1;
 
-	if (!dev_name || !attr)
+	if (!dev_name || !attr || attr_size < 0)
 		return -1;
 	idx = srcu_read_lock(&mca_sysfs_registry_srcu);
 	dev = mca_sysfs_get_device("xm_power", dev_name);
@@ -272,8 +274,12 @@ int mca_sysfs_create_files(const char *dev_name,
 	ret = 0;
 	for (int i = 0; i < attr_size; i++) {
 		ret = sysfs_create_file(&dev->kobj, &attr[i].attr.attr);
-		if (ret)
-			sysfs_remove_file(&dev->kobj, &attr[i].attr.attr);
+		if (ret) {
+			/* The failed file may belong to an earlier caller. */
+			while (i-- > 0)
+				sysfs_remove_file(&dev->kobj, &attr[i].attr.attr);
+			break;
+		}
 	}
 out:
 	srcu_read_unlock(&mca_sysfs_registry_srcu, idx);
@@ -286,7 +292,7 @@ void mca_sysfs_init_attrs(struct attribute **attrs,
 {
 	int i;
 
-	if (!attrs || !attr_info)
+	if (!attrs || !attr_info || size < 0)
 		return;
 
 	for (i = 0; i < size; i++)
@@ -380,6 +386,7 @@ struct mca_debugfs_group {
 	struct list_head node;
 	struct mca_debugfs_attr_data *attrs;
 	struct dentry **files;
+	int file_count;
 };
 
 static int mca_debugfs_template_show(struct seq_file *s, void *d)
@@ -420,7 +427,7 @@ static ssize_t mca_debugfs_template_write(struct file *file,
 	int ret;
 
 	pattr = ((struct seq_file *)file->private_data)->private;
-	if (!pattr || !pattr->attr_info->store) {
+	if (!pattr || !pattr->attr_info || !pattr->attr_info->store) {
 		pr_err("invalid store\n");
 		return -EINVAL;
 	}
@@ -491,6 +498,7 @@ int mca_debugfs_create_group(const char *dir_name,
 	group = kzalloc(sizeof(*group), GFP_KERNEL);
 	if (!group)
 		return -ENOMEM;
+	group->file_count = attr_size;
 	group->attrs = kcalloc(attr_size, sizeof(*group->attrs), GFP_KERNEL);
 	group->files = kcalloc(attr_size, sizeof(*group->files), GFP_KERNEL);
 	if (!group->attrs || !group->files) {
@@ -533,6 +541,28 @@ free_group:
 }
 EXPORT_SYMBOL(mca_debugfs_create_group);
 
+void mca_debugfs_remove_data(void *data)
+{
+	struct mca_debugfs_group *group, *next;
+	int i;
+
+	if (!data)
+		return;
+	mutex_lock(&g_mca_debugfs_dir_lock);
+	list_for_each_entry_safe(group, next, &g_mca_debugfs_groups, node) {
+		if (group->attrs[0].private != data)
+			continue;
+		for (i = 0; i < group->file_count; i++)
+			debugfs_remove(group->files[i]);
+		list_del(&group->node);
+		kfree(group->files);
+		kfree(group->attrs);
+		kfree(group);
+	}
+	mutex_unlock(&g_mca_debugfs_dir_lock);
+}
+EXPORT_SYMBOL(mca_debugfs_remove_data);
+
 static int mca_debugfs_init(void)
 {
 	int ret;
@@ -569,6 +599,11 @@ int mca_debugfs_create_group(const char *dir_name,
 	return 0;
 }
 EXPORT_SYMBOL(mca_debugfs_create_group);
+
+void mca_debugfs_remove_data(void *data)
+{
+}
+EXPORT_SYMBOL(mca_debugfs_remove_data);
 
 static int mca_debugfs_init(void)
 {

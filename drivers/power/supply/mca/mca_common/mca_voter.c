@@ -18,6 +18,8 @@
  */
 #include <mca/common/mca_log.h>
 #include <mca/common/mca_voter.h>
+
+#include "mca_voter_lifecycle.h"
 #include <linux/srcu.h>
 
 #ifndef MCA_LOG_TAG
@@ -599,7 +601,8 @@ int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled,
 	}
 #endif
 
-	votable->voted_on = true;
+	/* A failed hardware update must not suppress the next identical vote. */
+	votable->voted_on = !rc;
 out:
 	mca_unlock_votable(votable);
 	return rc;
@@ -642,26 +645,30 @@ int mca_vote_override(struct mca_votable *votable, const char *override_client,
 	}
 
 	if (enabled) {
-		rc = votable->callback(votable, votable->data, val,
-				       override_client);
+		if (votable->callback)
+			rc = votable->callback(votable, votable->data, val,
+					       override_client);
 		if (!rc) {
-			strncpy(votable->override_client, override_client,
+			strscpy(votable->override_client, override_client,
 				CLIENT_MAX_LEN);
 			votable->override_result = val;
 			mca_log_err("%s ovrried vote %d", override_client,
 				    votable->override_result);
 		}
 	} else {
-		rc = votable->callback(
-			votable, votable->data, votable->effective_result,
-			mca_get_client_str(votable,
-					   votable->effective_client_id));
+		if (votable->callback)
+			rc = votable->callback(votable, votable->data,
+					       votable->effective_result,
+					       mca_get_client_str(votable,
+								  votable->effective_client_id));
 		votable->override_result = -EINVAL;
 		mca_log_err("%s cleared ovrried vote %d", override_client,
 			    votable->override_result);
 	}
 
 out:
+	if (rc)
+		votable->voted_on = false;
 	mca_unlock_votable(votable);
 	return rc;
 }
@@ -682,6 +689,8 @@ int mca_rerun_election(struct mca_votable *votable)
 			votable, votable->data, effective_result,
 			mca_get_client_str(votable,
 					   votable->effective_client_id));
+	if (rc)
+		votable->voted_on = false;
 	mca_unlock_votable(votable);
 	return rc;
 }
@@ -834,6 +843,70 @@ static const struct file_operations mca_votable_status_ops = {
 	.release = single_release,
 };
 
+static int mca_detached_vote(struct mca_votable *votable, void *data,
+			     int result, const char *client)
+{
+	return -ENODEV;
+}
+
+/* Keep shared handles valid while their provider's private state is absent. */
+void mca_detach_votables(void *data)
+{
+	struct mca_votable *votable, *found;
+	unsigned long flags;
+	int idx;
+
+	if (!data)
+		return;
+
+	idx = srcu_read_lock(&mca_voter_read_srcu);
+	for (;;) {
+		found = NULL;
+		spin_lock_irqsave(&votable_list_slock, flags);
+		list_for_each_entry(votable, &votable_list, list) {
+			if (READ_ONCE(votable->data) == data) {
+				found = votable;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&votable_list_slock, flags);
+		if (!found)
+			break;
+
+		mca_lock_votable(found);
+		if (found->data == data) {
+			found->callback = mca_detached_vote;
+			WRITE_ONCE(found->data, NULL);
+		}
+		mca_unlock_votable(found);
+	}
+	srcu_read_unlock(&mca_voter_read_srcu, idx);
+}
+EXPORT_SYMBOL(mca_detach_votables);
+
+static struct mca_votable *
+mca_reuse_votable(struct mca_votable *votable, int type,
+		  int (*callback)(struct mca_votable *, void *, int, const char *),
+		  int default_value, void *data)
+{
+	struct mca_votable *ret = votable;
+
+	mca_lock_votable(votable);
+	if (votable->callback == mca_detached_vote) {
+		if (votable->type != type) {
+			ret = ERR_PTR(-EINVAL);
+		} else {
+			votable->callback = callback;
+			WRITE_ONCE(votable->data, data);
+			votable->default_value = default_value;
+			/* Apply retained votes on the provider's next normal vote. */
+			votable->voted_on = false;
+		}
+	}
+	mca_unlock_votable(votable);
+	return ret;
+}
+
 struct mca_votable *mca_create_votable(
 	const char *name, int votable_type,
 	int (*callback)(struct mca_votable *votable, void *data,
@@ -842,11 +915,17 @@ struct mca_votable *mca_create_votable(
 {
 	struct mca_votable *votable;
 	unsigned long flags;
+	int idx;
 
 	if (!name)
 		return ERR_PTR(-EINVAL);
 
+	idx = srcu_read_lock(&mca_voter_read_srcu);
 	votable = mca_find_votable(name);
+	if (votable)
+		votable = mca_reuse_votable(votable, votable_type, callback,
+					    default_value, data);
+	srcu_read_unlock(&mca_voter_read_srcu, idx);
 	if (votable)
 		return votable;
 

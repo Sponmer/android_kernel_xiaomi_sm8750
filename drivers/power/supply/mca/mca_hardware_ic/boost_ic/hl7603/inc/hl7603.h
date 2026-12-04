@@ -54,6 +54,10 @@ struct boost_bypass_dev {
 	struct device *dev;
 	struct i2c_client *client;
 	struct notifier_block panel_nb;
+#ifdef CONFIG_DEBUG_FS
+	struct dentry *debug_dir;
+	struct dentry *debug_file;
+#endif
 
 	bool suport_hbm;
 	u32 vout_threshold;

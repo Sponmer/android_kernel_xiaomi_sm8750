@@ -33,6 +33,9 @@
 #include <mca/smartchg/smart_chg_class.h>
 #include <linux/unistd.h>
 #include <mca/common/mca_sysfs.h>
+
+#include "../../../mca_platform/mca_fg_lifecycle.h"
+#include "../../../mca_common/mca_log_lifecycle.h"
 #include <mca/common/mca_hwid.h>
 #include <mca/common/mca_event.h>
 #include <mca/strategy/strategy_class.h>
@@ -173,10 +176,8 @@ static int __fg_write_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 static int __fg_read_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 {
 	int ret = 0;
-	int i;
-	char tmp[1024];
 	struct i2c_msg msgs[2];
-	int cnt = 0, retry_cnt = 1;
+	int retry_cnt = 1;
 
 	/* write reg addr */
 	msgs[0].addr = client->addr;
@@ -198,13 +199,6 @@ static int __fg_read_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 				ret = -EIO;
 			mca_log_err("i2c read block reg 0x%02X faild, ret:%d, cnt:%d\n", reg, ret, retry_cnt);
 
-			/* print block data */
-			cnt = scnprintf(tmp, sizeof(tmp), "block data: ");
-			for(i = 0; i < len; i++) {
-				cnt = scnprintf(tmp + cnt, sizeof(tmp), "0x%02X ", buf[i]);
-			}
-			scnprintf(tmp + cnt, sizeof(tmp), "\n");
-			mca_log_err("%s", tmp);
 			usleep_range(4000, 4100);
 			retry_cnt++;
 		} else {
@@ -733,7 +727,7 @@ static int fg_get_gague_mode(struct bq_fg_chip *bq)
 
 static int fg_set_fastcharge_mode(struct bq_fg_chip *bq, bool enable)
 {
-	u8 data[2];
+	u8 data[2] = { 0 };
 	int ret, len = 0;
 
 	if (bq->fast_mode == enable)
@@ -749,7 +743,15 @@ static int fg_set_fastcharge_mode(struct bq_fg_chip *bq, bool enable)
 
 	data[0] = enable;
 	mca_log_info("set fastcharge mode: enable: %d\n", enable);
-	if (enable) {
+	if (bq->support_new_soc_smooth) {
+		data[0] = 0;
+		ret = fg_mac_write_block(bq, FG_MAC_CMD_FASTCHARGE_DIS,
+					 data, sizeof(data));
+		if (ret < 0) {
+			mca_log_info("could not write fastcharge = %d\n", ret);
+			return ret;
+		}
+	} else if (enable) {
 		ret = fg_mac_write_block(bq, FG_MAC_CMD_FASTCHARGE_EN, data, len);
 
 		if (ret < 0) {
@@ -934,13 +936,23 @@ static int fg_read_original_temperature(struct bq_fg_chip *bq, int *temp)
 {
 	int ret;
 	u16 temp_now = 0;
+	u8 data[8] = { 0 };
 
 	if (bq->fg_error) {
 		*temp = FG_ERROR_FAKE_TEMP;
 		return 0;
 	}
 
-	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_ORIGINAL_TEMP], &temp_now);
+	if (bq->fg_vendor == BQ27Z561) {
+		ret = fg_read_word(bq, bq->regs[BQ_FG_REG_INTERNAL_TEMP],
+				   &temp_now);
+	} else {
+		/* Xiaomi-compatible gauges expose raw temperature through MAC. */
+		ret = fg_mac_read_block(bq, FG_MAC_CMD_ORI_TMP, data,
+					sizeof(data));
+		if (ret >= 0)
+			temp_now = BYTES_TO_U16(data);
+	}
 	if (ret < 0) {
 		mca_log_info("could not read original temperature, ret = %d\n", ret);
 		return ret;
@@ -1007,7 +1019,7 @@ static void fg_read_packvolt(struct bq_fg_chip *bq, int *packvolt)
 	if (bq->fg_error)
 		return;
 
-	if (fg_read_word(bq, bq->regs[BQ_FG_REG_ORIGINAL_TEMP], &raw) < 0) {
+	if (fg_read_word(bq, bq->regs[BQ_FG_REG_PACK_VOLT], &raw) < 0) {
 		mca_log_err("could not read volt\n");
 		return;
 	}
@@ -2387,20 +2399,31 @@ static int fg_read_first_usage_date(struct bq_fg_chip *bq, u8 *buf)
 	return 0;
 }
 
+static int fg_parse_usage_date(const char *buf, size_t size, char date[9])
+{
+	size_t i, used = 0;
+
+	if (!buf)
+		return -EINVAL;
+	for (i = 0; i < size && buf[i]; i++) {
+		if (isspace(buf[i]))
+			continue;
+		if (used == 8 || !isdigit(buf[i]))
+			return -EINVAL;
+		date[used++] = buf[i];
+	}
+	date[used] = '\0';
+	return used == 8 ? 0 : -EINVAL;
+}
+
 static void fg_write_fake_first_usage_date(struct bq_fg_chip *bq, const char *buf, size_t size)
 {
-	int ret, len;
 	unsigned char data[32] = { 0 };
-	char *tmp_buf = NULL;
+	char tmp_buf[9];
+	int ret;
 
-	tmp_buf = kzalloc(size + 1, GFP_KERNEL);
-	if (!tmp_buf)
+	if (!bq || fg_parse_usage_date(buf, size, tmp_buf))
 		return;
-
-	len = strlen(tmp_buf);
-
-	strscpy(tmp_buf, buf, size + 1);
-	mca_log_info("write first_usage_date=%s,len=%d\n", tmp_buf,len);
 
 	ret = fg_mac_read_block(bq, FG_MAC_CMD_UI_SOH, data, 32);
 	if (ret < 0) {
@@ -2419,30 +2442,19 @@ static void fg_write_fake_first_usage_date(struct bq_fg_chip *bq, const char *bu
 
 	data[12] = data[12] + (tmp_buf[5] & 0xF);
 
-	if (fg_mac_write_block(bq, FG_MAC_CMD_UI_SOH, data, 32))
+	if (fg_mac_write_block(bq, FG_MAC_CMD_UI_SOH, data, 32) < 0)
 		mca_log_err("write first_usage_date failed\n");
 }
 
 static void fg_write_first_usage_date(struct bq_fg_chip *bq, const char *buf, size_t size)
 {
-	int ret, len;
 	unsigned char data[32] = { 0 };
 	unsigned char data_temp[32] = { 0 };
-	char *tmp_buf = NULL;
-	int retry = 0;
-	size_t i, j;
+	char tmp_buf[9];
+	int ret, retry = 0;
 
-	tmp_buf = kzalloc(size + 1, GFP_KERNEL);
-	if (!tmp_buf)
+	if (!bq || fg_parse_usage_date(buf, size, tmp_buf))
 		return;
-
-	for (i = 0, j = 0; i < size && buf[i]; i++) {
-		if (!isspace(buf[i]))
-			tmp_buf[j++] = buf[i];
-	}
-	tmp_buf[j] = '\0';
-	len = strnlen(tmp_buf, size);
-	mca_log_info("write first_usage_date=%s,len=%d\n", tmp_buf, len);
 
 	ret = fg_mac_read_block(bq, FG_MAC_CMD_UI_SOH, data, 32);
 	if (ret < 0) {
@@ -2469,7 +2481,7 @@ static void fg_write_first_usage_date(struct bq_fg_chip *bq, const char *buf, si
 
 	data[12] = data[12] + (tmp_buf[5] & 0xF);
 
-	if (fg_mac_write_block(bq, FG_MAC_CMD_UI_SOH, data, 32))
+	if (fg_mac_write_block(bq, FG_MAC_CMD_UI_SOH, data, 32) < 0)
 		mca_log_err("write first_usage_date failed\n");
 
 	while (retry <= 2) {
@@ -2510,6 +2522,8 @@ static int fg_set_one_first_usage_date(void *data, const char *date)
 {
 	struct bq_fg_chip *bq = (struct bq_fg_chip *)data;
 
+	if (!bq || !date)
+		return -EINVAL;
 	fg_write_first_usage_date(bq, date, strlen(date));
 	return 0;
 }
@@ -2616,30 +2630,34 @@ static int fg_read_ttf(struct bq_fg_chip *bq, int *ttf)
 	return 0;
 }
 
-static int StringToHex(char *str, unsigned char *out, unsigned int *outlen)
+static int StringToHex(const char *str, unsigned char *out,
+		       unsigned int out_size, unsigned int *outlen)
 {
-	char *p = str;
-	char high = 0, low = 0;
-	int tmplen = strlen(p), cnt = 0;
+	size_t length, bytes, i;
+	int high, low;
 
-	if (!p)
-		return 0;
-
-	tmplen = strlen(p);
-	while (cnt < (tmplen / 2)) {
-		high = ((*p > '9') && ((*p <= 'F') || (*p <= 'f'))) ? *p - 48 - 7 : *p - 48;
-		low = (*(++ p) > '9' && ((*p <= 'F') || (*p <= 'f'))) ? *(p) - 48 - 7 : *(p) - 48;
-		out[cnt] = ((high & 0x0f) << 4 | (low & 0x0f));
-		p++;
-		cnt++;
+	if (!str || !out || !outlen)
+		return -EINVAL;
+	*outlen = 0;
+	length = strlen(str);
+	bytes = length / 2 + length % 2;
+	if (bytes > out_size)
+		return -E2BIG;
+	for (i = 0; i < length / 2; i++) {
+		high = hex_to_bin(str[i * 2]);
+		low = hex_to_bin(str[i * 2 + 1]);
+		if (high < 0 || low < 0)
+			return -EINVAL;
+		out[i] = (high << 4) | low;
 	}
-	if (tmplen % 2 != 0)
-		out[cnt] = ((*p > '9') && ((*p <= 'F') || (*p <= 'f'))) ? *p - 48 - 7 : *p - 48;
-
-	if (!outlen)
-		*outlen = tmplen / 2 + tmplen % 2;
-
-	return tmplen / 2 + tmplen % 2;
+	if (length % 2) {
+		low = hex_to_bin(str[length - 1]);
+		if (low < 0)
+			return -EINVAL;
+		out[bytes - 1] = low;
+	}
+	*outlen = bytes;
+	return bytes;
 }
 
 static int fg_sha256_auth(struct bq_fg_chip *bq, u8 *rand_num, int length)
@@ -2659,8 +2677,8 @@ static int fg_sha256_auth(struct bq_fg_chip *bq, u8 *rand_num, int length)
 	t_buf[0] = 0x00;
 	t_buf[1] = 0x00;
 
-	if (length > 32)
-		return  0;
+	if (!bq || !rand_num || length < 0 || length > 32)
+		return -EINVAL;
 
 	memcpy(t_buf + 2, rand_num, length);
 	cksum_calc = checksum(rand_num, length);
@@ -2693,8 +2711,9 @@ static int get_verify_digest(struct bq_fg_chip *bq, char *buf)
 	int i;
 	int len;
 
-	if (!bq)
-		return 0;
+	if (!bq || !buf)
+		return -EINVAL;
+	buf[0] = '\0';
 
 	for (i = 0; i < BATTERY_DIGEST_LEN; i++) {
 		memset(digest_buf, 0, sizeof(digest_buf));
@@ -2710,18 +2729,19 @@ static int get_verify_digest(struct bq_fg_chip *bq, char *buf)
 
 static int set_verify_digest(struct bq_fg_chip *bq, u8 *rand_num)
 {
-	int i;
+	unsigned int length;
+	int ret;
 	u8 random[BATTERY_DIGEST_LEN] = {0};
 	char kbuf[BATTERY_RANDOM_LEN + 1] = {0};
 
-	if (!bq)
-		return 0;
+	if (!bq || !rand_num)
+		return -EINVAL;
 
 	strscpy(kbuf, rand_num, BATTERY_RANDOM_LEN + 1);
-	StringToHex(kbuf, random, &i);
-	fg_sha256_auth(bq, random, BATTERY_DIGEST_LEN);
-
-	return 0;
+	ret = StringToHex(kbuf, random, sizeof(random), &length);
+	if (ret < 0)
+		return ret;
+	return fg_sha256_auth(bq, random, BATTERY_DIGEST_LEN);
 }
 
 static void fg_update_lifetime_data(struct bq_fg_chip *bq)
@@ -4290,6 +4310,10 @@ static int bq_parse_dt(struct bq_fg_chip *bq)
 
 	bq->support_version_compatible =
 		of_property_read_bool(node, "support-version-compatible");
+	bq->support_batt_manager_4p0 =
+		of_property_read_bool(node, "support_batt_manager_4p0");
+	bq->support_new_soc_smooth =
+		of_property_read_bool(node, "support_new_soc_smooth");
 	mca_parse_dts_u32(node, "support_nvt1000_ota",
 			  &bq->support_nvt1000_ota, 0);
 
@@ -4386,17 +4410,21 @@ static void fg_store_ui_soh(struct bq_fg_chip *bq, const char *buf, size_t size)
 	unsigned char data[32] = { 0 };
 	unsigned int temp = 0;
 	char *tmp_buf = NULL;
+	char *storage;
 
-	tmp_buf = kzalloc(size + 1, GFP_KERNEL);
-	if (!tmp_buf)
+	if (!bq || !buf)
 		return;
-
-	strscpy(tmp_buf, buf, size + 1);
+	storage = kstrndup(buf, size, GFP_KERNEL);
+	if (!storage)
+		return;
+	tmp_buf = storage;
 	mca_log_info("%s\n", tmp_buf);
 	while ((pchar = strsep(&tmp_buf, " ")) != NULL) {
+		if (!*pchar)
+			continue;
 		if (kstrtouint(pchar, 0, &temp)) {
 			mca_log_err("pchar cover to int fail\n");
-			goto _write_reg;
+			goto out;
 		}
 		data_uisoh[count] = (unsigned char)temp;
 		mca_log_info("data_uisoh[%d]=%d\n", count, data_uisoh[count]);
@@ -4405,19 +4433,22 @@ static void fg_store_ui_soh(struct bq_fg_chip *bq, const char *buf, size_t size)
 			break;
 	}
 
-_write_reg:
+	if (!count)
+		goto out;
 	bq->ui_soh = data_uisoh[0];
 
 	ret = fg_mac_read_block(bq, FG_MAC_CMD_UI_SOH, data, 32);
 	if (ret < 0) {
 		mca_log_info("failed to get first_usage\n");
-		return;
+		goto out;
 	}
 	for (i = 0; i < 11; i++)
 		data[i] = data_uisoh[i];
 
-	if (fg_mac_write_block(bq, FG_MAC_CMD_UI_SOH, data, 32))
+	if (fg_mac_write_block(bq, FG_MAC_CMD_UI_SOH, data, 32) < 0)
 		mca_log_err("write ui_soh failed\n");
+out:
+	kfree(storage);
 }
 
 /* Caller holds i2c_rw_lock across the MAC transaction. */
@@ -4484,6 +4515,19 @@ fg_diag_mac_read(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
 	ret = __fg_mac_read_block(bq, cmd, buf, len);
 	mutex_unlock(&bq->i2c_rw_lock);
 	return ret;
+}
+
+static int fg_read_if_sig(struct bq_fg_chip *bq, unsigned int *value)
+{
+	u8 data[32] = { 0 };
+	int ret;
+
+	ret = fg_diag_mac_read(bq, FG_MAC_CMD_IF_SIG, data, sizeof(data));
+	if (ret < 0)
+		return ret;
+
+	*value = get_unaligned_be16(data);
+	return 0;
 }
 
 static int fg_toggle_co(struct bq_fg_chip *bq, u8 co_cmd, int expect, u8 *data)
@@ -5464,18 +5508,28 @@ static ssize_t fg_sysfs_show(struct device *dev,
 static ssize_t fg_sysfs_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count);
 
+/* These sysfs-only selectors are not part of the platform FG ops ABI. */
+enum bq_fg_sysfs_private_attr {
+	BQ_FG_SYSFS_IF_SIG = FG_IC_PROP_MAX,
+	BQ_FG_SYSFS_SUPPORT_BATT_MANAGER_4P0,
+};
+
 struct mca_sysfs_attr_info fg_sysfs_field_tbl[] = {
+	mca_sysfs_attr_ro(fg_sysfs, 0440, BQ_FG_SYSFS_IF_SIG, if_sig),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, BQ_FG_SYSFS_SUPPORT_BATT_MANAGER_4P0,
+			  support_batt_manager_4p0),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CHIP_OK, chip_ok),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_VOL, vbatt),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_PACK_VOL, pack_vbatt),
+	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_PACK_VOL, pack_vbat),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CURRENT, ibatt),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_RSOC, rsoc),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_TEMP, temp),
 	mca_sysfs_attr_rw(fg_sysfs, 0664, FG_IC_PROP_CYCLE, cyclecount),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_QMAX, qmax),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_RM, rm),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_FCC, charger_full),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_SOH, soh),
+	mca_sysfs_attr_ro(fg_sysfs, 0664, FG_IC_PROP_RM, rm),
+	mca_sysfs_attr_ro(fg_sysfs, 0664, FG_IC_PROP_FCC, charger_full),
+	mca_sysfs_attr_ro(fg_sysfs, 0664, FG_IC_PROP_SOH, soh),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_FCC_SOH, fcc_soh),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_FAST_CHARGE, fast_charge),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_RESISTANCE_ID, resistance_id),
@@ -5551,25 +5605,25 @@ struct mca_sysfs_attr_info fg_sysfs_field_tbl[] = {
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CSD_FLAG, csd_flag),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CSD_R1, csd_r1),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CSD_R2, csd_r2),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CUV_COUNT, cuv_count),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CUV_LAST_CYCLE, cuv_last_cycle),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_OCD_COUNT, ocd_count),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_OCD_LAST_CYCLE, ocd_last_cycle),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_HCUV_COUNT, hcuv_count),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_HCUV_LAST_CYCLE, hcuv_last_cycle),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_HOCD_COUNT, hocd_count),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_HOCD_LAST_CYCLE, hocd_last_cycle),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_HSCD_COUNT, hscd_count),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_HSCD_LAST_CYCLE, hscd_last_cycle),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_CUV_COUNT, cuv_count),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_CUV_LAST_CYCLE, cuv_last_cycle),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_OCD_COUNT, ocd_count),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_OCD_LAST_CYCLE, ocd_last_cycle),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_HCUV_COUNT, hcuv_count),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_HCUV_LAST_CYCLE, hcuv_last_cycle),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_HOCD_COUNT, hocd_count),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_HOCD_LAST_CYCLE, hocd_last_cycle),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_HSCD_COUNT, hscd_count),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_HSCD_LAST_CYCLE, hscd_last_cycle),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CO_STATUS, co_status),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CO_AUTO_OPEN, co_auto_open),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_CO_AUTO_OPEN, co_auto_open),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CHEM_DF_SIGN, chem_df_sign),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_DCR_SLOPE1, dcr_slope1),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_DCR_SLOPE2, dcr_slope2),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_DCR_SLOPE3, dcr_slope3),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_MAX_DSG_CURRENT, max_dsg_current),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_MIN_TEMP, min_temp),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_MIN_VOLTAGE, min_voltage),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_MAX_DSG_CURRENT, max_dsg_current),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_MIN_TEMP, min_temp),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_MIN_VOLTAGE, min_voltage),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CHARGE_ABSOC, charge_absoc),
 };
 
@@ -5593,6 +5647,10 @@ static ssize_t fg_sysfs_show(struct device *dev,
 	struct bq_fg_chip *info = (struct bq_fg_chip *)dev_get_drvdata(dev);
 	const char *strval;
 	bool fc_val;
+	unsigned int if_sig;
+
+	if (!info)
+		return -ENODEV;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 		fg_sysfs_field_tbl, FG_SYSFS_ATTRS_SIZE);
@@ -5600,6 +5658,17 @@ static ssize_t fg_sysfs_show(struct device *dev,
 		return -1;
 
 	switch (attr_info->sysfs_attr_name) {
+	case BQ_FG_SYSFS_IF_SIG:
+		ret = fg_read_if_sig(info, &if_sig);
+		if (ret < 0)
+			return ret;
+		count = scnprintf(buf, PAGE_SIZE, "%x\n", if_sig);
+		break;
+	case BQ_FG_SYSFS_SUPPORT_BATT_MANAGER_4P0:
+		count = scnprintf(buf, PAGE_SIZE, "%d\n",
+				  info->fg_vendor == MPC7012 &&
+				  info->support_batt_manager_4p0);
+		break;
 	case FG_IC_PROP_CHIP_OK:
 		fg_get_chip_ok(info, &val);
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
@@ -6051,14 +6120,34 @@ static ssize_t fg_sysfs_store(struct device *dev,
 {
 	struct mca_sysfs_attr_info *attr_info;
 	struct bq_fg_chip *info = (struct bq_fg_chip *)dev_get_drvdata(dev);
-	int val;
+	int val = 0;
+
+	if (!info)
+		return -ENODEV;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 		fg_sysfs_field_tbl, FG_SYSFS_ATTRS_SIZE);
 	if (!attr_info)
 		return -1;
 
-	(void)kstrtoint(buf, 10, &val);
+	switch (attr_info->sysfs_attr_name) {
+	case FG_IC_PROP_SEAL:
+	case FG_IC_PROP_CYCLE:
+	case FG_IC_PROP_COUNT_LEVEL1:
+	case FG_IC_PROP_COUNT_LEVEL2:
+	case FG_IC_PROP_COUNT_LEVEL3:
+	case FG_IC_PROP_COUNT_LOWTEMP:
+	case FG_IC_PROP_MONITOR_ISC:
+	case FG_IC_PROP_LEARNING_POWER:
+	case FG_IC_PROP_CONSTANT_POWER:
+	case FG_IC_PROP_REFERANCE_POWER:
+	case FG_IC_PROP_LEARNING_POWER_B:
+		if (kstrtoint(buf, 10, &val))
+			return -EINVAL;
+		break;
+	default:
+		break;
+	}
 
 	switch (attr_info->sysfs_attr_name) {
 	case FG_IC_PROP_SEAL:
@@ -6082,7 +6171,8 @@ static ssize_t fg_sysfs_store(struct device *dev,
 		info->count_lowtemp = val;
 		break;
 	case FG_IC_PROP_DEVICE_NAME:
-		strscpy(info->fake_device_name, buf, count + 1);
+		strscpy(info->fake_device_name, buf,
+			sizeof(info->fake_device_name));
 		break;
 	case FG_IC_PROP_MONITOR_ISC:
 		fg_set_isc_alert_level(info, val);
@@ -6452,7 +6542,8 @@ static int bq27z561_dump_log_head(void *data, char *buf, int size)
 static int bq27z561_dump_log_context(void *data, char *buf, int size)
 {
 	struct bq_fg_chip *bq = (struct bq_fg_chip *)data;
-	int rsoc, soh, volt, curr, rm, fcc, qmax, temp;
+	int rsoc = 0, soh = 0, volt = 0, curr = 0;
+	int rm = 0, fcc = 0, qmax = 0, temp = 0;
 	int soa = -1;
 
 	if (!data)
@@ -6642,10 +6733,20 @@ static int bq_fg_resume(struct device *dev)
 static void bq_fg_remove(struct i2c_client *client)
 {
 	struct bq_fg_chip *bq = i2c_get_clientdata(client);
+	unsigned int log_id;
 
+	if (bq->sysfs_dev) {
+		fg_sysfs_remove_group(bq->sysfs_dev);
+		bq->sysfs_dev = NULL;
+	}
+	log_id = bq->dev_role ? MCA_CHARGE_LOG_ID_FG_MASTER_IC :
+				MCA_CHARGE_LOG_ID_FG_SLAVE_IC;
+	mca_log_charge_log_unregister(log_id, bq);
+	platform_fg_ic_ops_unregister(bq->dev_role, bq);
+	device_init_wakeup(bq->dev, false);
 	mutex_destroy(&bq->data_lock);
 	mutex_destroy(&bq->i2c_rw_lock);
-	fg_sysfs_remove_group(bq->sysfs_dev);
+	i2c_set_clientdata(client, NULL);
 }
 
 static void bq_fg_shutdown(struct i2c_client *client)
@@ -6680,4 +6781,3 @@ module_i2c_driver(bq_fg_driver);
 MODULE_DESCRIPTION("TI BQ27Z561 Driver");
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("Texas Instruments");
-

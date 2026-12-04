@@ -304,6 +304,7 @@ struct adapter_cmd_type_fx {
 struct adapter_cmd_type_info {
 	u8 receive_data;
 	struct adapter_cmd_type_fx *cmd_fx;
+	unsigned int num_adapters;
 };
 
 typedef enum trans_data_flag {
@@ -377,13 +378,17 @@ struct strategy_basic_wireless_smartchg_data {
 
 struct strategy_wireless_irq_node {
 	struct list_head node;
-	int int_mask;
+	u32 int_mask;
 };
 
 struct strategy_wireless_dev {
 	struct device *dev;
 	int strategy_init_done;
 	struct power_supply *batt_psy;
+	bool stopping;
+	unsigned int resources;
+	spinlock_t work_lock; /* Serialize stop with all work queue producers. */
+	struct list_head irq_header;
 
 	struct list_head header;
 	wait_queue_head_t wait_que;

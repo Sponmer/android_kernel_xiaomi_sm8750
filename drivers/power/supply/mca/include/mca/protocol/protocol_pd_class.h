@@ -31,6 +31,7 @@ enum uvdm_state {
 	USBPD_UVDM_CMD_INIT = 50,
 	USBPD_UVDM_CMD_NAK = 100,
 	USBPD_UVDM_REQUEST_PD_DR = 200,
+	USBPD_UVDM_SUPPORT_KEEP_PDO = 0xfe,
 	USBPD_UVDM_RESET_VSAFE0V = 0xff,
 };
 
@@ -83,7 +84,10 @@ struct protocol_class_pd_ops {
 	int (*protocol_pd_get_pd_typec_accessory_mode)(int *typec_accessory_mode, void *data);
 	int (*protocol_pd_get_cap)(int cap_type, struct adapter_power_cap *tacap, void *data);
 	int (*protocol_pd_get_adapter_id)(unsigned int *adapter_id, void *data);
+	int (*protocol_pd_get_usb_vendor_id)(unsigned int *vendor_id, void *data);
+	int (*protocol_pd_get_product_vdo)(unsigned int *product_vdo, void *data);
 	int (*protocol_pd_get_adapter_svid)(unsigned int *adapter_svid, void *data);
+	int (*protocol_pd_get_has_dp)(bool *has_dp, void *data);
 	int (*protocol_pd_request_vdm_cmd)(enum uvdm_state cmd, unsigned int *data,
 		unsigned int data_len, void *priv);
 	int (*protocol_pd_get_vdm_cmd)(int *cmd, struct usbpd_vdm_data *vdm_data, void *data);
@@ -95,7 +99,6 @@ struct protocol_class_pd_ops {
 	int (*protocol_pd_get_verify_process)(int *verify_process, void *data);
 	int (*protocol_pd_set_pd_verifed)(int pd_verifed, void *data);
 	int (*protocol_pd_get_pd_verifed)(int *pd_verifed, void *data);
-	int (*protocol_pd_get_has_dp)(bool *has_dp, void *data);
 	int (*protocol_pd_get_cid_status)(bool *status, void *data);
 	int (*protocol_pd_get_otg_plugin_status)(bool *status, void *data);
 	int (*protocol_pd_set_cc_toggle)(bool en, void *data);
@@ -105,6 +108,7 @@ struct protocol_class_pd_ops {
 	int (*protocol_pd_get_cc_short_vbus)(int *cc_short_vbus, void *data);
 	int (*protocol_pd_get_suspend_support_status)(bool *pdsuspendsupported, void *data);
 	int (*protocol_pd_get_zimi_cypress_flag)(int *zimi_cypress_flag, void *data);
+	int (*protocol_pd_get_support_keep_pdo)(int *support_keep_pdo, void *data);
 };
 
 int protocol_class_pd_register_ops(unsigned int port_num, struct protocol_class_pd_ops *ops, void *data);
@@ -137,6 +141,10 @@ int protocol_class_pd_set_pd_typec_accessory_mode(unsigned int port_num, int typ
 int protocol_class_pd_get_pd_typec_accessory_mode(unsigned int port_num, int *typec_accessory_mode);
 int protocol_class_pd_get_cap(unsigned int port_num, int cap_type, struct adapter_power_cap *tacap);
 int protocol_class_pd_get_adapter_id(unsigned int port_num, unsigned int *adapter_id);
+int protocol_class_pd_get_usb_vendor_id(unsigned int port_num,
+					unsigned int *vendor_id);
+int protocol_class_pd_get_product_vdo(unsigned int port_num,
+				      unsigned int *product_vdo);
 int protocol_class_pd_get_adapter_svid(unsigned int port_num, unsigned int *adapter_svid);
 int protocol_class_pd_request_vdm_cmd(unsigned int port_num, enum uvdm_state cmd,
 	unsigned int *data, unsigned int data_len);
@@ -159,6 +167,8 @@ int protocol_class_pd_get_cc_status(unsigned int port_num, bool *status);
 int protocol_class_pd_get_cc_short_vbus(unsigned int port_num, int *cc_short_vbus);
 int protocol_class_pd_get_suspend_support_status(unsigned int port_num, bool *pdsuspendsupported);
 int protocol_class_pd_get_zimi_cypress_flag(unsigned int port_num, int *zimi_cypress_flag);
+int protocol_class_pd_get_support_keep_pdo(unsigned int port_num,
+					   int *support_keep_pdo);
 int protocol_class_pd_get_port_num(void);
 
 #endif /* _MCA_PROTOCOL_PROTOCOL_PD_CLASS_H_ */

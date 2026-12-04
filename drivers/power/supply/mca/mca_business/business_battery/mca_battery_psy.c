@@ -29,6 +29,7 @@
 #include <linux/thermal.h>
 #include <linux/version.h>
 #include <mca/common/mca_log.h>
+#include "../../mca_common/mca_log_lifecycle.h"
 #include <mca/platform/platform_buckchg_class.h>
 #include <mca/strategy/strategy_fg_class.h>
 #include "inc/mca_battery_psy.h"
@@ -303,13 +304,13 @@ static int batt_psy_get_prop(struct power_supply *psy,
 		pval->intval = POWER_SUPPLY_TECHNOLOGY_LIPO;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-		rc = strategy_class_fg_get_rm(&pval->intval);
+		rc = strategy_class_fg_get_comp_rm(&pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
 		rc = strategy_class_fg_ops_get_cyclecount(&pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		rc = strategy_class_fg_get_fcc(&pval->intval);
+		rc = strategy_class_fg_get_comp_fcc(&pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		rc = strategy_class_fg_get_dc(&pval->intval);
@@ -420,15 +421,24 @@ static int battery_psy_init(struct batt_psy_info *info)
 
 	batt_cfg.drv_data = info;
 	batt_cfg.of_node = info->dev->of_node;
-	info->batt_psy = devm_power_supply_register(info->dev, &_batt_psy_desc,
-						    &batt_cfg);
+	info->batt_psy = power_supply_register(info->dev, &_batt_psy_desc,
+					       &batt_cfg);
 	if (IS_ERR(info->batt_psy)) {
 		mca_log_err("Couldn't register battery power supply\n");
-		return PTR_ERR(info->batt_psy);
+		rc = PTR_ERR(info->batt_psy);
+		info->batt_psy = NULL;
+		return rc;
 	}
 
 	info->tzd = thermal_tripless_zone_device_register(
 			info->batt_psy->desc->name, info->batt_psy, &psy_tzd_ops, &tzp);
+	if (IS_ERR(info->tzd)) {
+		rc = PTR_ERR(info->tzd);
+		info->tzd = NULL;
+		power_supply_unregister(info->batt_psy);
+		info->batt_psy = NULL;
+		return rc;
+	}
 
 	return rc;
 }
@@ -505,10 +515,17 @@ struct batt_psy_info *business_battery_psy_init(struct device *dev)
 
 void business_battery_psy_deinit(struct batt_psy_info *info)
 {
-	if (!info || !info->batt_psy)
+	if (!info)
 		return;
-
-	power_supply_unregister(info->batt_psy);
+	mca_log_charge_log_unregister(MCA_CHARGE_LOG_ID_BATTERY_INFO, info);
+	if (info->tzd)
+		thermal_zone_device_unregister(info->tzd);
+	if (info->batt_psy)
+		power_supply_unregister(info->batt_psy);
+	if (info->usb_psy)
+		power_supply_put(info->usb_psy);
+	if (info->wls_psy)
+		power_supply_put(info->wls_psy);
 }
 
 /*

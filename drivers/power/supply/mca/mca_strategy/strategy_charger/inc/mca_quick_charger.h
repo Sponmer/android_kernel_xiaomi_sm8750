@@ -19,6 +19,8 @@
 #ifndef __MCA_QUICK_CHARGE_H__
 #define __MCA_QUICK_CHARGE_H__
 
+#include <mca/smartchg/smart_chg_class.h>
+
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -218,9 +220,26 @@ enum mca_quick_charge_volt_step_para_ele {
 	MCA_QUICK_CHG_VSTEP_PARA_MAX,
 };
 
+#define DROP_FCC_PARA_MAX_GROUP 4
+
+struct mca_quick_charge_drop_fcc_para {
+	int cyclecount;
+	int drop_fcc_step;
+};
+
+#define ENABLE_CP_PARA_MAX_GROUP 4
+
+struct mca_quick_charge_enable_cp_para {
+	int cyclecount;
+	int vbat_diff;
+	int soc_threshold;
+};
+
 struct mca_quick_charge_volt_step_para {
 	int volt_ratio;
+	int cycle_count;
 	int cur_gap;
+	int vbat_gap;
 	int vstep_ratio;
 };
 
@@ -315,6 +334,14 @@ struct mca_quick_charge_adp_info {
 	struct adapter_power_cap cap_info;
 };
 
+struct mca_quick_charge_ibat_queue_info {
+	int data[5];
+	int count;
+	int index;
+	unsigned int sum;
+	int avg;
+};
+
 struct mca_quick_charge_ibus_queue_info {
 	int data[MCA_QUICK_CHG_IBUS_QUENE_SIZE];
 	int count;
@@ -392,6 +419,7 @@ struct mca_quick_charge_process_data {
 	int delta_ibat;
 	int single_curr;
 	int max_curr;
+	int non_mi_pps_curr;
 	int open_path;
 	int multi_ibus_th;
 	int again_multi_ibus_th;
@@ -427,8 +455,12 @@ struct mca_quick_charge_process_data {
 	struct secure_quick_charge_data secure_info;
 	struct mca_quick_charge_ibus_queue_info ibus_queue;
 	int sw_ocp_curr;
+	int decrease_sum;
+	int taper_fcc_ma;
 	bool cp_iic_ok;
 	bool stop_charging;
+	bool drop_float_volt_done;
+	struct mca_quick_charge_ibat_queue_info ibat_queue;
 };
 
 struct mca_quick_charge_sysfs_data {
@@ -449,6 +481,12 @@ struct mca_quick_charge_smartchg_data {
 };
 
 struct mca_quick_charge_info {
+	/* Serializes work admission with teardown. */
+	spinlock_t work_lock;
+	bool stopping;
+	bool sysfs_registered;
+	bool reboot_registered;
+	struct mca_baa_guard baa_guard;
 	struct device *dev;
 	struct mca_votable *input_suspend_voter;
 	struct mca_votable *buck_input_voter;
@@ -489,6 +527,7 @@ struct mca_quick_charge_info {
 	int div_delta_volt[CHG_MODE_MAX];
 	int div_single_curr[CHG_MODE_MAX];
 	int div_max_curr[CHG_MODE_MAX];
+	int non_mi_pps_max_curr[CHG_MODE_MAX];
 	int open_path_th[CHG_MODE_MAX];
 	int multi_ibus_th[CHG_MODE_MAX];
 	int again_multi_ibus_th[CHG_MODE_MAX];
@@ -524,6 +563,16 @@ struct mca_quick_charge_info {
 	bool taper_done_no_retry;
 	bool pd_switch_to_pmic;
 	struct mca_quick_charge_volt_step_para vstep_para[VSTEP_PARA_MAX_GROUP];
+	int vstep_para_columns;
+	int anti_overvoltage_strategy;
+	int drop_fv_cycle;
+	int drop_fv_value;
+	int cyclecount;
+	int enable_cp_para_size;
+	struct mca_quick_charge_enable_cp_para enable_cp_para[ENABLE_CP_PARA_MAX_GROUP];
+	int drop_fcc_para_size;
+	struct mca_quick_charge_drop_fcc_para drop_fcc_para[DROP_FCC_PARA_MAX_GROUP];
+	bool base_flip_same;
 	struct mca_quick_charge_batt_para_info batt_para[FG_IC_MAX];
 	struct mca_quick_charge_batt_para_info base_flip_para[FG_SITE_MAX];
 	struct mca_quick_charge_vfc_para vfc_para;
@@ -576,6 +625,17 @@ struct mca_quick_charge_info {
 	bool no_div1_flag;
 	bool last_stage_flag;
 	int cp_mode_switch_threshold[CHG_MODE_MAX][2];
+	struct delayed_work delay_enable_pmic_work;
+	struct mca_votable *buck_charge_enable_voter;
+	bool switch_normal;
+	int curr_max;
+	int batt_emerg;
+	struct mutex batt_safe_lock;
+	bool batt_safe_active;
+	bool support_batt_safe_lvl;
+	bool batt_safe_ilim_loaded;
+	/* No initialization of this voter was found in the stock module. */
+	struct mca_votable *curr_max_voter;
 };
 
 #endif /* __MCA_QUICK_CHARGE_H__ */

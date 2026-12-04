@@ -108,8 +108,8 @@ int mca_parse_dts_u8_count(const struct device_node *np, const char *prop,
 	}
 
 	len = of_property_count_u8_elems(np, prop);
-	if ((len <= 0) || ((unsigned int)len % col != 0) ||
-	    ((unsigned int)len > row * col)) {
+	if (len <= 0 || !col || (unsigned int)len % col != 0 ||
+	    (unsigned int)len / col > row) {
 		mca_log_err("prop %s length read fail\n", prop);
 		return -EINVAL;
 	}
@@ -130,8 +130,8 @@ int mca_parse_dts_u32_count(const struct device_node *np, const char *prop,
 	}
 
 	len = of_property_count_u32_elems(np, prop);
-	if ((len <= 0) || ((unsigned int)len % col != 0) ||
-	    ((unsigned int)len > row * col)) {
+	if (len <= 0 || !col || (unsigned int)len % col != 0 ||
+	    (unsigned int)len / col > row) {
 		mca_log_err("prop %s length read fail\n", prop);
 		return -EINVAL;
 	}
@@ -205,8 +205,8 @@ int mca_parse_dts_count_strings(const struct device_node *np, const char *prop,
 	}
 
 	len = of_property_count_strings(np, prop);
-	if ((len <= 0) || ((unsigned int)len % col != 0) ||
-	    ((unsigned int)len > row * col)) {
+	if (len <= 0 || !col || (unsigned int)len % col != 0 ||
+	    (unsigned int)len / col > row) {
 		mca_log_err("prop %s length read fail\n", prop);
 		return -EINVAL;
 	}

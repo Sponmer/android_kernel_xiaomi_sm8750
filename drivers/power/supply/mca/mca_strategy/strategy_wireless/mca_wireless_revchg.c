@@ -32,6 +32,9 @@
 #include <linux/workqueue.h>
 #include <linux/power_supply.h>
 #include <linux/platform_device.h>
+#include <linux/srcu.h>
+#include <linux/spinlock.h>
+#include "../../mca_common/mca_voter_lifecycle.h"
 
 #include "inc/mca_wireless_revchg.h"
 #include <mca/common/mca_log.h>
@@ -57,7 +60,20 @@
 static int mca_wireless_rev_charge_config(int enable);
 static void mca_wireless_rev_set_reverse_src(int boost_src);
 
-static struct mca_wireless_revchg *g_wls_rev_info;
+static struct mca_wireless_revchg __rcu *g_wls_rev_info;
+static DEFINE_MUTEX(wls_rev_owner_lock);
+DEFINE_STATIC_SRCU(wls_rev_srcu);
+
+static void wls_rev_queue(struct mca_wireless_revchg *info,
+			  struct delayed_work *work, unsigned long delay)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	if (!info->stopping)
+		schedule_delayed_work(work, delay);
+	spin_unlock_irqrestore(&info->work_lock, flags);
+}
 
 static ATOMIC_NOTIFIER_HEAD(pen_charge_state_notifier);
 
@@ -85,7 +101,9 @@ static void mca_wireless_user_disable_revchg_work(struct work_struct *work)
 
 int mca_wireless_rev_get_rev_boost_default(int *rev_boost_default)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
@@ -97,7 +115,9 @@ EXPORT_SYMBOL(mca_wireless_rev_get_rev_boost_default);
 
 int mca_wireless_rev_get_user_reverse_chg(bool *user_reverse_chg)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
@@ -113,17 +133,21 @@ EXPORT_SYMBOL(mca_wireless_rev_get_user_reverse_chg);
 
 int mca_wireless_rev_set_user_reverse_chg(bool user_reverse_chg)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	if (user_reverse_chg) {
 		info->proc_data.user_reverse_chg = true;
-		schedule_delayed_work(&info->user_enable_revchg_work, 0);
+		wls_rev_queue(info, &info->user_enable_revchg_work, 0);
 	} else {
 		info->proc_data.user_reverse_chg = false;
-		schedule_delayed_work(&info->user_disable_revchg_work, 0);
+		wls_rev_queue(info, &info->user_disable_revchg_work, 0);
 	}
 
 	return 0;
@@ -132,7 +156,9 @@ EXPORT_SYMBOL(mca_wireless_rev_set_user_reverse_chg);
 
 int mca_wireless_rev_get_reverse_chg(bool *reverse_chg_en)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
@@ -148,10 +174,14 @@ EXPORT_SYMBOL(mca_wireless_rev_get_reverse_chg);
 
 int mca_wireless_rev_set_reverse_chg(bool reverse_chg_en)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	if (reverse_chg_en)
 		info->proc_data.reverse_chg_en = true;
@@ -164,10 +194,14 @@ EXPORT_SYMBOL(mca_wireless_rev_set_reverse_chg);
 
 int mca_wireless_rev_set_usb_plugin(bool wls_sleep_usb_insert)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	if (wls_sleep_usb_insert)
 		info->proc_data.wls_sleep_usb_insert = true;
@@ -180,7 +214,9 @@ EXPORT_SYMBOL(mca_wireless_rev_set_usb_plugin);
 
 int mca_wireless_rev_get_fw_update(bool *fw_update)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
@@ -196,7 +232,9 @@ EXPORT_SYMBOL(mca_wireless_rev_get_fw_update);
 
 int mca_wireless_rev_get_reverse_chg_state(int *state)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
@@ -212,10 +250,14 @@ EXPORT_SYMBOL(mca_wireless_rev_get_reverse_chg_state);
 
 int mca_wireless_rev_set_firmware_state(int fw_update_state)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	info->proc_data.firmware_update_state = fw_update_state;
 
@@ -225,7 +267,9 @@ EXPORT_SYMBOL(mca_wireless_rev_set_firmware_state);
 
 int mca_wireless_rev_get_firmware_state(int *state)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
@@ -246,13 +290,17 @@ static int mca_wireless_rev_download_firmware(void)
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
 	struct mca_event_notify_data event_data = { 0 };
 	u8 check_result = 0;
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
 
-	platform_class_wireless_get_fw_version_check(WIRELESS_ROLE_MASTER,
-						     &check_result);
+	ret = platform_class_wireless_get_fw_version_check(WIRELESS_ROLE_MASTER,
+							   &check_result);
+	if (ret < 0 && !info->proc_data.force_download)
+		return ret;
 	if ((check_result ==
 	     (BOOT_CHECK_SUCCESS | RX_CHECK_SUCCESS | TX_CHECK_SUCCESS)) &&
 	    !info->proc_data.force_download) {
@@ -278,12 +326,13 @@ static int mca_wireless_rev_download_firmware(void)
 
 static int mca_wireless_rev_onekey_download_firmware(void)
 {
-	int ret = 0;
-	int len;
+	int ret, cleanup_ret, len;
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
 	struct mca_event_notify_data event_data = { 0 };
 	u8 check_result = 0;
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
@@ -302,55 +351,46 @@ static int mca_wireless_rev_onekey_download_firmware(void)
 				WIRELESS_ROLE_MASTER);
 		else
 			ret = mca_wireless_rev_download_firmware();
-
-		if (ret < 0) {
-			info->proc_data.firmware_update_state =
-				FIRMWARE_UPDATE_ERROR;
-			len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
-				       "POWER_SUPPLY_WLS_FW_STATE=%d",
-				       FIRMWARE_UPDATE_ERROR);
-			event_data.event = event;
-			event_data.event_len = len;
-			mca_event_report_uevent(&event_data);
-			mca_log_err("wireless_download_firmware fail!!!");
+		if (ret < 0)
 			goto onekey_download_exit;
-		}
 		msleep(100);
-	}
 
-	if (!info->proc_data.only_check) {
 		ret = mca_wireless_rev_charge_config(false);
+		if (ret < 0)
+			goto onekey_download_exit;
 		msleep(1000);
 		ret = mca_wireless_rev_charge_config(true);
+		if (ret < 0)
+			goto onekey_download_exit;
 	}
 
-	platform_class_wireless_get_fw_version_check(WIRELESS_ROLE_MASTER,
-						     &check_result);
-	if (check_result ==
+	ret = platform_class_wireless_get_fw_version_check(WIRELESS_ROLE_MASTER,
+							   &check_result);
+	if (ret < 0)
+		goto onekey_download_exit;
+	if (check_result !=
 	    (BOOT_CHECK_SUCCESS | RX_CHECK_SUCCESS | TX_CHECK_SUCCESS)) {
-		ret = platform_class_wireless_set_confirm_data(
-			WIRELESS_ROLE_MASTER, 0x66);
-		mca_log_err("wireless_download_firmware success");
-		info->proc_data.firmware_update_state = FIRMWARE_UPDATE_FINISH;
-		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
-			       "POWER_SUPPLY_WLS_FW_STATE=%d",
-			       FIRMWARE_UPDATE_FINISH);
-		event_data.event = event;
-		event_data.event_len = len;
-		mca_event_report_uevent(&event_data);
-	} else {
-		info->proc_data.firmware_update_state = FIRMWARE_UPDATE_ERROR;
-		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
-			       "POWER_SUPPLY_WLS_FW_STATE=%d",
-			       FIRMWARE_UPDATE_ERROR);
-		event_data.event = event;
-		event_data.event_len = len;
-		mca_event_report_uevent(&event_data);
-		mca_log_err("wireless_check_firmware fail!!!");
+		ret = -EIO;
+		goto onekey_download_exit;
 	}
+	ret = platform_class_wireless_set_confirm_data(WIRELESS_ROLE_MASTER, 0x66);
 
 onekey_download_exit:
-	ret = mca_wireless_rev_charge_config(false);
+	cleanup_ret = mca_wireless_rev_charge_config(false);
+	if (ret >= 0 && cleanup_ret < 0)
+		ret = cleanup_ret;
+	info->proc_data.firmware_update_state = ret < 0 ?
+		FIRMWARE_UPDATE_ERROR : FIRMWARE_UPDATE_FINISH;
+	len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+		       "POWER_SUPPLY_WLS_FW_STATE=%d",
+		       info->proc_data.firmware_update_state);
+	event_data.event = event;
+	event_data.event_len = len;
+	mca_event_report_uevent(&event_data);
+	if (ret < 0)
+		mca_log_err("wireless_download_firmware fail: %d\n", ret);
+	else
+		mca_log_err("wireless_download_firmware success");
 	return ret;
 }
 
@@ -362,10 +402,14 @@ int mca_wireless_rev_update_fw_version(int cmd)
 	struct mca_event_notify_data event_data = { 0 };
 	int power_good = 0;
 	int usb_online = 0, rsoc = 0, vcell = 0;
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	if (info->proc_data.fw_updating) {
 		mca_log_info("Firmware Update is on going!\n");
@@ -448,8 +492,7 @@ int mca_wireless_rev_update_fw_version(int cmd)
 
 	if ((!usb_online && vcell >= 3800 && rsoc > 5) ||
 	    (cmd != FW_UPDATE_POWER_ON))
-		schedule_delayed_work(&info->fw_update_work,
-				      msecs_to_jiffies(0));
+		wls_rev_queue(info, &info->fw_update_work, msecs_to_jiffies(0));
 	else
 		mca_log_info(
 			"No update wls firmware: usb_online = %d, rsoc =%d, vcell = %d",
@@ -461,10 +504,14 @@ EXPORT_SYMBOL(mca_wireless_rev_update_fw_version);
 
 int mca_wireless_rev_set_wired_chg_ok(bool ok)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	info->proc_data.wired_chg_ok = ok;
 	return 0;
@@ -473,7 +520,9 @@ EXPORT_SYMBOL(mca_wireless_rev_set_wired_chg_ok);
 
 static int mca_wireless_rev_charger_adapter_config(int enable)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 	int ret = 0;
 	bool usb_present = false;
 	int otg_boost_enable = 0, otg_gate_enable = 0;
@@ -525,7 +574,9 @@ static int mca_wireless_rev_charger_boost_config(int enable)
 	int otg_boost_vol = 5200;
 	EN_SRC en_boost = REV_EN_BOOST;
 	int src_enable;
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 	int power_good = 0;
 
 	if (!info)
@@ -613,7 +664,9 @@ static int mca_wireless_rev_external_boost_config(int enable)
 {
 	int ret = 0;
 	int retry_cnt = 0;
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
@@ -660,7 +713,9 @@ static int mca_wireless_rev_firmware_update_boost_config(int enable)
 	int otg_boost_vol = 5200;
 	EN_SRC en_boost = REV_EN_BOOST;
 	int src_enable;
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return -1;
@@ -730,7 +785,9 @@ static int mca_wireless_rev_firmware_update_boost_config(int enable)
 
 static int mca_wireless_rev_charge_config(int enable)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 	int ret = 0;
 	int power_good = 0;
 
@@ -777,7 +834,9 @@ static int mca_wireless_rev_charge_config(int enable)
 
 static int mca_wireless_rev_switch_reverse_boost_src(int boost_src)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 	int usb_real_type = 0;
 	int len;
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
@@ -843,7 +902,7 @@ static int mca_wireless_rev_switch_reverse_boost_src(int boost_src)
 	}
 
 	/*use delay work to enable tx to avoid enable tx in irq process, otherwise it will cause irq process slowly*/
-	schedule_delayed_work(&info->enable_tx_work, msecs_to_jiffies(100));
+	wls_rev_queue(info, &info->enable_tx_work, msecs_to_jiffies(100));
 exit:
 	mca_log_info("relax dev\n");
 	pm_relax(info->dev);
@@ -853,7 +912,9 @@ exit:
 
 static void mca_wireless_rev_set_reverse_src(int boost_src)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 
 	if (!info)
 		return;
@@ -877,7 +938,9 @@ static void mca_wireless_rev_set_reverse_src(int boost_src)
 
 int mca_wireless_rev_enable_reverse_charge(bool enable)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
+	guard(srcu)(&wls_rev_srcu);
+	struct mca_wireless_revchg *info =
+		srcu_dereference(g_wls_rev_info, &wls_rev_srcu);
 	int power_good = 0;
 	int pen_hall3;
 	int pen_hall4;
@@ -891,6 +954,8 @@ int mca_wireless_rev_enable_reverse_charge(bool enable)
 
 	if (!info)
 		return -1;
+	if (enable && READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	if (info->proc_data.fw_updating) {
 		info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
@@ -916,10 +981,14 @@ int mca_wireless_rev_enable_reverse_charge(bool enable)
 
 	if (enable) {
 		if (info->support_tx_only) {
-			platform_class_wireless_get_pen_hall3(
-				WIRELESS_ROLE_MASTER, &pen_hall3);
-			platform_class_wireless_get_pen_hall4(
-				WIRELESS_ROLE_MASTER, &pen_hall4);
+			ret = platform_class_wireless_get_pen_hall3(WIRELESS_ROLE_MASTER,
+								    &pen_hall3);
+			if (ret < 0)
+				return ret;
+			ret = platform_class_wireless_get_pen_hall4(WIRELESS_ROLE_MASTER,
+								    &pen_hall4);
+			if (ret < 0)
+				return ret;
 			if (pen_hall3 && pen_hall4) {
 				mca_log_info(
 					"pen is not attached, don't enable reverse charge\n");
@@ -970,19 +1039,16 @@ int mca_wireless_rev_enable_reverse_charge(bool enable)
 		mca_log_err("start reverse_charge_config_work\n");
 		platform_class_cp_get_mode(0, &cp_mode);
 		extra = (cp_mode & 0x4) ? 5000 : 0;
-		schedule_delayed_work(&info->reverse_charge_config_work,
-				      msecs_to_jiffies(extra + 200));
-		schedule_delayed_work(
-			&info->tx_ping_timeout_work,
-			msecs_to_jiffies(extra + REVERSE_PING_TIMEOUT_TIMER));
-		schedule_delayed_work(&info->monitor_work,
-				      msecs_to_jiffies(75));
+		wls_rev_queue(info, &info->reverse_charge_config_work,
+			      msecs_to_jiffies(extra + 200));
+		wls_rev_queue(info, &info->tx_ping_timeout_work,
+			      msecs_to_jiffies(extra + REVERSE_PING_TIMEOUT_TIMER));
+		wls_rev_queue(info, &info->monitor_work, msecs_to_jiffies(75));
 		mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT,
 				       MCA_EVENT_WIRELESS_REVCHG, &rev_en);
 		if (info->support_tx_only)
-			schedule_delayed_work(
-				&info->pen_place_err_check_work,
-				msecs_to_jiffies(REVERSE_PPE_TIMEOUT_TIMER));
+			wls_rev_queue(info, &info->pen_place_err_check_work,
+				      msecs_to_jiffies(REVERSE_PPE_TIMEOUT_TIMER));
 	} else {
 		mca_log_err("close");
 		if (!info->proc_data.wireless_reverse_closing) {
@@ -1279,8 +1345,7 @@ static void mca_wireless_rev_test_start_work(struct work_struct *work)
 	mca_wireless_rev_enable_reverse_charge(true);
 	info->wait_for_reverse_test = false;
 	mca_log_info("[factory reverse test] start reverse charging test\n");
-	schedule_delayed_work(&info->reverse_test_stop_work,
-			      msecs_to_jiffies(12000));
+	wls_rev_queue(info, &info->reverse_test_stop_work, msecs_to_jiffies(12000));
 }
 
 static void mca_wireless_rev_test_stop_work(struct work_struct *work)
@@ -1420,9 +1485,8 @@ static void mca_wireless_rev_pen_data_handle_work(struct work_struct *work)
 	}
 
 	if (info->proc_data.reverse_chg_sts == REVERSE_STATE_TRANSFER) {
-		schedule_delayed_work(
-			&info->pen_data_handle_work,
-			msecs_to_jiffies(REVERSE_PEN_DELAY_TIMER));
+		wls_rev_queue(info, &info->pen_data_handle_work,
+			      msecs_to_jiffies(REVERSE_PEN_DELAY_TIMER));
 	}
 
 	mca_log_info("loop pen data handle work\n");
@@ -1464,8 +1528,7 @@ static void mca_wireless_rev_monitor_work(struct work_struct *work)
 	(void)platform_class_wireless_is_present(WIRELESS_ROLE_MASTER,
 						 &power_good);
 	if (!power_good)
-		schedule_delayed_work(&info->monitor_work,
-				      msecs_to_jiffies(1000));
+		wls_rev_queue(info, &info->monitor_work, msecs_to_jiffies(1000));
 }
 
 static void mca_wireless_rev_init_work(struct mca_wireless_revchg *info)
@@ -1535,9 +1598,8 @@ static void mca_wireless_reverse_chg_handler(struct mca_wireless_revchg *info)
 	case RTX_INT_PING:
 		if (!info->tx_timeout_flag)
 			cancel_delayed_work_sync(&info->tx_ping_timeout_work);
-		schedule_delayed_work(
-			&info->tx_transfer_timeout_work,
-			msecs_to_jiffies(REVERSE_TRANSFER_TIMEOUT_TIMER));
+		wls_rev_queue(info, &info->tx_transfer_timeout_work,
+			      msecs_to_jiffies(REVERSE_TRANSFER_TIMEOUT_TIMER));
 		mca_log_info("RTX_INT_PING");
 		break;
 	case RTX_INT_GET_RX:
@@ -1585,15 +1647,13 @@ static void mca_wireless_reverse_chg_handler(struct mca_wireless_revchg *info)
 			mca_event_report_uevent(&event_data);
 		}
 
-		schedule_delayed_work(
-			&info->tx_ping_timeout_work,
-			msecs_to_jiffies(REVERSE_PING_TIMEOUT_TIMER));
+		wls_rev_queue(info, &info->tx_ping_timeout_work,
+			      msecs_to_jiffies(REVERSE_PING_TIMEOUT_TIMER));
 		mca_log_info("RTX_INT_CEP_TIMEOUT: tx ping timeout!\n");
 		break;
 	case RTX_INT_EPT:
-		schedule_delayed_work(
-			&info->tx_ping_timeout_work,
-			msecs_to_jiffies(REVERSE_PING_TIMEOUT_TIMER));
+		wls_rev_queue(info, &info->tx_ping_timeout_work,
+			      msecs_to_jiffies(REVERSE_PING_TIMEOUT_TIMER));
 		mca_log_info("RTX_INT_EPT: end power transfer!\n");
 		break;
 	case RTX_INT_PROTECTION:
@@ -1602,8 +1662,7 @@ static void mca_wireless_reverse_chg_handler(struct mca_wireless_revchg *info)
 			(void)platform_class_wireless_get_poweroff_err_code(
 				WIRELESS_ROLE_MASTER, &err_code);
 			if (err_code == 4) {
-				schedule_delayed_work(&info->disable_tx_work,
-						      msecs_to_jiffies(700));
+				wls_rev_queue(info, &info->disable_tx_work, msecs_to_jiffies(700));
 				mca_charge_mievent_report(
 					CHARGE_DFX_WLS_TRX_UVLO, NULL, 0);
 			} else if (err_code != 0) {
@@ -1696,9 +1755,8 @@ static void mca_wireless_reverse_chg_handler(struct mca_wireless_revchg *info)
 		mca_log_info("RTX_INT_FOD: fod!!");
 		break;
 	case RTX_INT_EPT_PKT:
-		schedule_delayed_work(
-			&info->tx_transfer_timeout_work,
-			msecs_to_jiffies(REVERSE_TRANSFER_TIMEOUT_TIMER));
+		wls_rev_queue(info, &info->tx_transfer_timeout_work,
+			      msecs_to_jiffies(REVERSE_TRANSFER_TIMEOUT_TIMER));
 		mca_log_info("RTX_INT_EPT_PKT: ept receive!!");
 		break;
 	case RTX_INT_ERR_CODE:
@@ -1748,9 +1806,8 @@ static void mca_wireless_reverse_chg_handler(struct mca_wireless_revchg *info)
 		break;
 	case RTX_INT_TX_CONFIG:
 		mca_log_info("RTX_INT_TX_CONFIG trigger!");
-		schedule_delayed_work(
-			&info->pen_data_handle_work,
-			msecs_to_jiffies(REVERSE_PEN_DELAY_TIMER));
+		wls_rev_queue(info, &info->pen_data_handle_work,
+			      msecs_to_jiffies(REVERSE_PEN_DELAY_TIMER));
 		break;
 	case RTX_INT_TX_CHS_UPDATE:
 		mca_log_info("RTX_INT_TX_CHS_UPDATE trigger!");
@@ -1874,14 +1931,12 @@ mca_wireless_rev_process_usb_plug_change(int value,
 		if (info->is_switching)
 			info->rev_boost_src = CHARGER_ADAPTER;
 		else
-			schedule_delayed_work(&info->rev_update_to_wire_work,
-					      msecs_to_jiffies(0));
+			wls_rev_queue(info, &info->rev_update_to_wire_work, msecs_to_jiffies(0));
 	} else if (!info->proc_data.wls_sleep_fw_update && !usb_present) {
 		if (info->is_switching)
 			info->rev_boost_src = info->rev_boost_default;
 		else
-			schedule_delayed_work(&info->rev_update_to_boost_work,
-					      msecs_to_jiffies(0));
+			wls_rev_queue(info, &info->rev_update_to_boost_work, msecs_to_jiffies(0));
 	}
 }
 
@@ -1900,9 +1955,8 @@ mca_wireless_rev_process_online_change(int value,
 			STRATEGY_STATUS_TYPE_REV_TEST,
 			&info->wait_for_reverse_test);
 		if (info->wait_for_reverse_test)
-			schedule_delayed_work(
-				&info->reverse_test_start_work,
-				msecs_to_jiffies(REVERSE_TEST_DELAY_MS));
+			wls_rev_queue(info, &info->reverse_test_start_work,
+				      msecs_to_jiffies(REVERSE_TEST_DELAY_MS));
 	} else {
 		(void)platform_class_wireless_is_present(WIRELESS_ROLE_MASTER,
 							 &power_good);
@@ -2144,8 +2198,7 @@ static ssize_t strategy_wireless_rev_sysfs_show(struct device *dev,
 
 	switch (attr_info->sysfs_attr_name) {
 	case MCA_REV_CHG_WIRELESS_CHIP_FW:
-		rc = platform_class_wireless_get_fw_version(
-			WIRELESS_ROLE_MASTER, wls_fw_data);
+		rc = platform_class_wireless_get_fw_version(WIRELESS_ROLE_MASTER, wls_fw_data);
 		if (rc < 0)
 			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%s\n", wls_fw_data);
@@ -2163,61 +2216,72 @@ static ssize_t strategy_wireless_rev_sysfs_show(struct device *dev,
 			       info->proc_data.reverse_chg_sts);
 		break;
 	case MCA_REV_CHG_PEN_SOC:
-		(void)platform_class_wireless_get_pen_soc(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_pen_soc(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_REV_CHG_PEN_HALL3:
-		(void)platform_class_wireless_get_pen_hall3(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_pen_hall3(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_REV_CHG_PEN_HALL4:
-		(void)platform_class_wireless_get_pen_hall4(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_pen_hall4(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_REV_CHG_PEN_HALL3_S:
-		(void)platform_class_wireless_get_pen_hall3_s(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_pen_hall3_s(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_REV_CHG_PEN_HALL4_S:
-		(void)platform_class_wireless_get_pen_hall4_s(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_pen_hall4_s(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_REV_CHG_PEN_PPE_HALL_N:
-		(void)platform_class_wireless_get_pen_hall_ppe_n(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_pen_hall_ppe_n(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_REV_CHG_PEN_PPE_HALL_S:
-		(void)platform_class_wireless_get_pen_hall_ppe_s(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_pen_hall_ppe_s(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_REV_CHG_PEN_SS_VOLTAGE:
 		len = snprintf(buf, PAGE_SIZE, "%d\n", info->pen_ss_voltage);
 		break;
 	case MCA_REV_CHG_TX_VOUT:
-		(void)platform_class_wireless_get_tx_vout(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_tx_vout(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_REV_CHG_TX_IOUT:
-		(void)platform_class_wireless_get_tx_iout(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_tx_iout(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_REV_CHG_TX_TDIE:
-		(void)platform_class_wireless_get_temp(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_temp(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case MCA_REV_CHG_PEN_PLACE_ERR:
-		(void)platform_class_wireless_get_pen_place_err(
-			WIRELESS_ROLE_MASTER, &val);
+		rc = platform_class_wireless_get_pen_place_err(WIRELESS_ROLE_MASTER, &val);
+		if (rc < 0)
+			return rc;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	default:
@@ -2308,6 +2372,7 @@ static void strategy_wireless_rev_remove_group(struct device *dev)
 
 static inline int strategy_wireless_rev_create_group(struct device *dev)
 {
+	return 0;
 }
 
 static void strategy_wireless_rev_remove_group(struct device *dev)
@@ -2376,54 +2441,110 @@ static int mca_wireless_rev_shutdown_cb(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+static void mca_wireless_rev_cleanup(struct mca_wireless_revchg *info)
+{
+	unsigned long flags;
+
+	lockdep_assert_held(&wls_rev_owner_lock);
+	spin_lock_irqsave(&info->work_lock, flags);
+	WRITE_ONCE(info->stopping, true);
+	spin_unlock_irqrestore(&info->work_lock, flags);
+	if (info->sysfs_registered)
+		strategy_wireless_rev_remove_group(info->dev);
+	if (info->notifier_registered)
+		unregister_reboot_notifier(&info->shutdown_notifier);
+	if (info->strategy_registered)
+		mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_REV_WIRELESS, info);
+	mca_detach_votables(info);
+	cancel_delayed_work_sync(&info->fw_update_work);
+	cancel_delayed_work_sync(&info->poweron_update_work);
+	cancel_delayed_work_sync(&info->monitor_work);
+	cancel_delayed_work_sync(&info->reverse_charge_config_work);
+	cancel_delayed_work_sync(&info->tx_ping_timeout_work);
+	cancel_delayed_work_sync(&info->tx_transfer_timeout_work);
+	cancel_delayed_work_sync(&info->disable_tx_work);
+	cancel_delayed_work_sync(&info->enable_tx_work);
+	cancel_delayed_work_sync(&info->rev_update_to_wire_work);
+	cancel_delayed_work_sync(&info->rev_update_to_boost_work);
+	cancel_delayed_work_sync(&info->reverse_test_start_work);
+	cancel_delayed_work_sync(&info->reverse_test_stop_work);
+	cancel_delayed_work_sync(&info->pen_place_err_check_work);
+	cancel_delayed_work_sync(&info->pen_data_handle_work);
+	cancel_delayed_work_sync(&info->user_enable_revchg_work);
+	cancel_delayed_work_sync(&info->user_disable_revchg_work);
+	if (info->published) {
+		/* New mutators are stopped; let earlier exported calls finish. */
+		synchronize_srcu(&wls_rev_srcu);
+		if (info->proc_data.reverse_chg_en)
+			mca_wireless_rev_enable_reverse_charge(false);
+		rcu_assign_pointer(g_wls_rev_info, NULL);
+		synchronize_srcu(&wls_rev_srcu);
+	}
+	if (info->wakeup_enabled) {
+		pm_relax(info->dev);
+		device_init_wakeup(info->dev, false);
+	}
+}
+
 static int mca_wireless_revchg_probe(struct platform_device *pdev)
 {
 	struct mca_wireless_revchg *info;
-	static int probe_cnt;
-	int ret = 0;
+	int ret;
 
-	mca_log_info("probe_cnt = %d\n", ++probe_cnt);
+	guard(mutex)(&wls_rev_owner_lock);
+	if (rcu_access_pointer(g_wls_rev_info))
+		return -EBUSY;
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
-	if (!info) {
-		mca_log_err("out of memory\n");
+	if (!info)
 		return -ENOMEM;
-	}
-
 	info->dev = &pdev->dev;
 	platform_set_drvdata(pdev, info);
-	device_init_wakeup(info->dev, true);
-
-	ret = mca_wireless_rev_parse_dt(info);
-	info->rev_boost_src = info->rev_boost_default;
-
+	spin_lock_init(&info->work_lock);
 	mca_wireless_rev_init_work(info);
-
+	ret = mca_wireless_rev_parse_dt(info);
+	if (ret)
+		goto err;
+	info->rev_boost_src = info->rev_boost_default;
+	ret = device_init_wakeup(info->dev, true);
+	if (ret)
+		goto err;
+	info->wakeup_enabled = true;
 	info->usbin_rev_disable_voter = mca_create_votable(
 		"usbin_rev_disable", MCA_VOTE_OR,
 		mca_wireless_usbin_rev_disable_voter_cb, 0, info);
-	if (IS_ERR(info->usbin_rev_disable_voter))
-		return -1;
-
+	if (IS_ERR_OR_NULL(info->usbin_rev_disable_voter)) {
+		ret = info->usbin_rev_disable_voter ?
+			PTR_ERR(info->usbin_rev_disable_voter) : -ENOMEM;
+		goto err;
+	}
 	info->shutdown_notifier.notifier_call = mca_wireless_rev_shutdown_cb;
 	info->shutdown_notifier.priority = 255;
-	register_reboot_notifier(&info->shutdown_notifier);
-
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_REV_WIRELESS,
+	ret = register_reboot_notifier(&info->shutdown_notifier);
+	if (ret)
+		goto err;
+	info->notifier_registered = true;
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_REV_WIRELESS,
 					mca_wireless_rev_process_event,
-					mca_wireless_rev_get_status, NULL,
-					info);
-
+					mca_wireless_rev_get_status, NULL, info);
+	if (ret)
+		goto err;
+	info->strategy_registered = true;
 	info->proc_data.user_reverse_chg = true;
-
-	g_wls_rev_info = info;
-
+	rcu_assign_pointer(g_wls_rev_info, info);
+	info->published = true;
+	ret = strategy_wireless_rev_create_group(info->dev);
+	if (ret)
+		goto err;
+	info->sysfs_registered = true;
 #ifndef CONFIG_FACTORY_BUILD
-	schedule_delayed_work(&info->poweron_update_work,
-			      msecs_to_jiffies(POWER_ON_UPDATE_TIMER));
+	wls_rev_queue(info, &info->poweron_update_work,
+		      msecs_to_jiffies(POWER_ON_UPDATE_TIMER));
 #endif
-	strategy_wireless_rev_create_group(info->dev);
-	mca_log_info("probe %s\n",
-		     ret == -EPROBE_DEFER ? "Over probe cnt max" : "OK");
+	mca_log_info("probe OK\n");
+	return 0;
+err:
+	mca_wireless_rev_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
 	return ret;
 }
 
@@ -2434,7 +2555,12 @@ static const struct of_device_id match_table[] = {
 
 static int mca_wireless_revchg_remove(struct platform_device *pdev)
 {
-	strategy_wireless_rev_remove_group(&pdev->dev);
+	struct mca_wireless_revchg *info = platform_get_drvdata(pdev);
+
+	guard(mutex)(&wls_rev_owner_lock);
+	if (info)
+		mca_wireless_rev_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

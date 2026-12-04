@@ -16,14 +16,17 @@ enum adapter_protocol_type {
 	ADAPTER_PROTOCOL_MAX,
 };
 
+/* Wireless receiver IDs are also the adapter command-table row indices. */
 enum mca_adapter_type {
 	ADAPTER_NONE = 0,
 	ADAPTER_SDP,
-	ADAPTER_DCP,
 	ADAPTER_CDP,
-	ADAPTER_QC2,
+	ADAPTER_DCP,
+	/* Receiver ID 4 is reserved. */
+	ADAPTER_QC2 = 5,
 	ADAPTER_QC3,
 	ADAPTER_PD,
+	ADAPTER_AUTH_FAILED,
 	ADAPTER_XIAOMI_QC3,
 	ADAPTER_XIAOMI_PD,
 	ADAPTER_ZIMI_CAR_POWER,
@@ -32,7 +35,7 @@ enum mca_adapter_type {
 	ADAPTER_XIAOMI_PD_50W,
 	ADAPTER_XIAOMI_PD_60W,
 	ADAPTER_XIAOMI_PD_100W,
-	ADAPTER_AUTH_FAILED,
+	ADAPTER_MAX,
 };
 
 enum xm_charger_type {

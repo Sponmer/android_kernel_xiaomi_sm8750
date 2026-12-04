@@ -20,6 +20,9 @@
 #include <mca/platform/platform_cp_class.h>
 #include "inc/sc8581_reg.h"
 #include "inc/sc8581.h"
+#include "../../../mca_common/mca_log_lifecycle.h"
+#include "../../../mca_common/mca_sysfs_lifecycle.h"
+#include "../../../mca_platform/mca_platform_cp_lifecycle.h"
 #include <mca/common/mca_log.h>
 #include <mca/common/mca_event.h>
 #include <linux/version.h>
@@ -2388,20 +2391,25 @@ static int sc8581_register_irq(struct sc8581_device *bq)
 	}
 
 	bq->irq = gpio_to_irq(bq->irq_gpio);
-	if (bq->irq_gpio < 0) {
+	if (bq->irq <= 0) {
 		mca_log_info("%s failed to master get gpio_irq\n", bq->log_tag);
 		return -1;
 	}
 
-	ret = request_irq(bq->irq, sc8581_int_isr,
-			  IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-			  dev_name(bq->dev), bq);
+	ret = devm_request_irq(bq->dev, bq->irq, sc8581_int_isr,
+			       IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+			       dev_name(bq->dev), bq);
 	if (ret < 0) {
 		mca_log_info("%s failed to master request irq\n", bq->log_tag);
 		return -1;
 	}
 
-	enable_irq_wake(bq->irq);
+	bq->irq_requested = true;
+	ret = enable_irq_wake(bq->irq);
+	if (!ret)
+		bq->irq_wake_enabled = true;
+	else
+		mca_log_err("failed to enable IRQ wake: %d\n", ret);
 
 	return 0;
 }
@@ -2488,6 +2496,24 @@ static bool mca_cp_is_en_buck_project_hwid(void)
 	       hwid->hwid_value == EN_BUCK_PROJECT_HWID;
 }
 
+static void sc8581_cleanup(struct sc8581_device *bq)
+{
+	if (bq->ops_registered)
+		platform_class_cp_unregister_ops(bq->cp_role, bq);
+	mca_log_charge_log_unregister(MCA_CHARGE_LOG_ID_CP_MASTER_IC, bq);
+	mca_debugfs_remove_data(bq);
+	if (bq->irq_wake_enabled) {
+		disable_irq_wake(bq->irq);
+		bq->irq_wake_enabled = false;
+	}
+	if (bq->irq_requested) {
+		devm_free_irq(bq->dev, bq->irq, bq);
+		bq->irq_requested = false;
+	}
+	cancel_delayed_work_sync(&bq->irq_handle_work);
+	device_init_wakeup(bq->dev, false);
+}
+
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 9))
 static int sc8581_probe(struct i2c_client *client)
 #else
@@ -2521,6 +2547,8 @@ static int sc8581_probe(struct i2c_client *client,
 	}
 
 	ret = sc8581_init_gpio(bq);
+	if (ret)
+		return ret;
 	ret = cp_charge_detect_device(bq);
 	if (ret) {
 		mca_log_err("%s failed to detect device\n", bq->log_tag);
@@ -2541,7 +2569,7 @@ static int sc8581_probe(struct i2c_client *client,
 		mca_log_err("%s failed to init sc8581\n", bq->log_tag);
 		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
 				       MCA_EVENT_CP_IIC_ERROR, NULL);
-		return ret;
+		goto err_cleanup;
 	}
 
 	schedule_delayed_work(&bq->irq_handle_work, 0);
@@ -2559,13 +2587,21 @@ static int sc8581_probe(struct i2c_client *client,
 		mca_debugfs_create_group("sc85xx_00", cp_debugfs_field_tbl,
 					 CP_DEBUGFS_ATTRS_SIZE, bq);
 #endif
-	platform_class_cp_register_ops(bq->cp_role, &sc8581_chg_ops, bq);
+	ret = platform_class_cp_register_ops(bq->cp_role, &sc8581_chg_ops, bq);
+	if (ret)
+		goto err_cleanup;
+	bq->ops_registered = true;
 	mca_log_charge_log_register(MCA_CHARGE_LOG_ID_CP_MASTER_IC,
 				    &g_sc8581_log_ops, bq);
 	device_init_wakeup(bq->dev, true);
 	mca_log_err("%s probe success %d\n", bq->log_tag, ret);
 
 	return 0;
+
+err_cleanup:
+	sc8581_cleanup(bq);
+	i2c_set_clientdata(client, NULL);
+	return ret;
 }
 
 static int sc8581_suspend(struct device *dev)
@@ -2612,6 +2648,7 @@ static void sc8581_remove(struct i2c_client *client)
 	struct sc8581_device *bq = i2c_get_clientdata(client);
 	int ret = 0;
 
+	sc8581_cleanup(bq);
 	ret = cp_enable_adc(bq, false);
 	if (ret)
 		mca_log_err("%s failed to disable ADC\n", bq->log_tag);

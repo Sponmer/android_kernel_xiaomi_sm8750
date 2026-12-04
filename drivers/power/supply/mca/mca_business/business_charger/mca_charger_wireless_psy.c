@@ -186,8 +186,8 @@ static int charger_wireless_psy_init(struct wireless_psy_info *info)
 
 	wireless_cfg.drv_data = info;
 	wireless_cfg.of_node = info->dev->of_node;
-	info->wireless_psy = devm_power_supply_register(
-		info->dev, &_wireless_psy_desc, &wireless_cfg);
+	info->wireless_psy = power_supply_register(info->dev, &_wireless_psy_desc,
+						   &wireless_cfg);
 	if (IS_ERR(info->wireless_psy)) {
 		mca_log_err("Couldn't register wireless power supply\n");
 		return PTR_ERR(info->wireless_psy);
@@ -227,4 +227,6 @@ void business_charger_wireless_psy_deinit(struct wireless_psy_info *info)
 		return;
 
 	power_supply_unregister(info->wireless_psy);
+	if (info->batt_psy)
+		power_supply_put(info->batt_psy);
 }

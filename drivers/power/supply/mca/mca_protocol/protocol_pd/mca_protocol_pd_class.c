@@ -397,6 +397,55 @@ int protocol_class_pd_get_adapter_id(unsigned int port_num, unsigned int *adapte
 }
 EXPORT_SYMBOL(protocol_class_pd_get_adapter_id);
 
+int protocol_class_pd_get_usb_vendor_id(unsigned int port_num,
+					unsigned int *vendor_id)
+{
+	struct protocol_class_pd_ops_data *temp_data =
+		protocol_class_pd_get_ops_data(port_num);
+
+	if (!vendor_id)
+		return -EINVAL;
+	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_usb_vendor_id))
+		return -EOPNOTSUPP;
+
+	return temp_data->ops->protocol_pd_get_usb_vendor_id(vendor_id,
+							   temp_data->data);
+}
+EXPORT_SYMBOL(protocol_class_pd_get_usb_vendor_id);
+
+int protocol_class_pd_get_product_vdo(unsigned int port_num,
+				      unsigned int *product_vdo)
+{
+	struct protocol_class_pd_ops_data *temp_data =
+		protocol_class_pd_get_ops_data(port_num);
+
+	if (!product_vdo)
+		return -EINVAL;
+	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_product_vdo))
+		return -EOPNOTSUPP;
+
+	return temp_data->ops->protocol_pd_get_product_vdo(product_vdo,
+							 temp_data->data);
+}
+EXPORT_SYMBOL(protocol_class_pd_get_product_vdo);
+
+int protocol_class_pd_get_support_keep_pdo(unsigned int port_num,
+					   int *support_keep_pdo)
+{
+	struct protocol_class_pd_ops_data *temp_data =
+		protocol_class_pd_get_ops_data(port_num);
+
+	if (!support_keep_pdo)
+		return -EINVAL;
+	if (protocol_class_pd_invalid_ops(temp_data,
+					  protocol_pd_get_support_keep_pdo))
+		return -EOPNOTSUPP;
+
+	return temp_data->ops->protocol_pd_get_support_keep_pdo(support_keep_pdo,
+							      temp_data->data);
+}
+EXPORT_SYMBOL(protocol_class_pd_get_support_keep_pdo);
+
 int protocol_class_pd_get_adapter_svid(unsigned int port_num, unsigned int *adapter_svid)
 {
 	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);

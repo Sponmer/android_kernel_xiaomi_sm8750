@@ -137,7 +137,7 @@ enum bq_fg_reg_idx {
 	BQ_FG_REG_CN,		/* Current Now */
 	BQ_FG_REG_AVER_CURRENT,		/* Average Current */
 	BQ_FG_REG_BATT_STATUS,	/* BatteryStatus */
-	BQ_FG_REG_ORIGINAL_TEMP,	/* InternalTemperature (raw die temp) */
+	BQ_FG_REG_PACK_VOLT,	/* Vendor pack voltage */
 	BQ_FG_REG_TTE,		/* Time to Empty */
 	BQ_FG_REG_TTF,		/* Time to Full */
 	BQ_FG_REG_FCC,		/* Full Charge Capacity */
@@ -176,6 +176,7 @@ enum bq_fg_reg_idx {
 	NVT_FG_REG_EST_POWER_B,	/*Estimated power input B*/
 	NVT_FG_REG_ACT_POWER_B,	/*Actual power output B*/
 	NVT_FG_REG_POWER_DEV_B,	/*Estimated power-Actual power output B*/
+	BQ_FG_REG_INTERNAL_TEMP,	/* TI InternalTemperature */
 	NUM_REGS,
 };
 
@@ -186,7 +187,7 @@ static u8 bq27z561_regs[NUM_REGS] = {
 	0x0C,	/* CURRENT NOW */
 	0x14,	/* AVG CURRENT */
 	0x0A,	/* FLAGS */
-	0x1E,	/* InternalTemperature (original/raw die temp) */
+	0x1E,	/* Vendor pack voltage */
 	0x16,	/* Time to empty */
 	0x18,	/* Time to full */
 	0x12,	/* Full charge capacity */
@@ -225,6 +226,7 @@ static u8 bq27z561_regs[NUM_REGS] = {
 	0x95,	/*Estimated power input B*/
 	0x97,	/*Actual power output B*/
 	0x99,	/*Estimated power-Actual power output B*/
+	0x28,	/* TI InternalTemperature */
 };
 
 enum bq_fg_mac_cmd {
@@ -257,6 +259,7 @@ enum bq_fg_mac_cmd {
 	FG_MAC_CMD_CALC_RVALUE = 0x0066,
 	FG_MAC_CMD_OVER_VOL_DURATION = 0x0067,
 	FG_MAC_CMD_REL_SOH = 0x0069,
+	FG_MAC_CMD_ORI_TMP = 0x006A,
 	FG_MAC_CMD_BATT_SN = 0x0070,
 	FG_MAC_CMD_QMAX_CYCLECOUNT	= 0x0071,
 	FG_MAC_CMD_ITSTATUS1	= 0x0073,
@@ -434,6 +437,8 @@ struct bq_fg_chip {
 	bool batt_td_1;	/* full depleted */
 	bool support_voltage_record_level;
 	bool support_version_compatible;
+	bool support_batt_manager_4p0;
+	bool support_new_soc_smooth;
 	bool support_co_by_gpio;
 	int co_gpio;
 	int support_nvt1000_ota;

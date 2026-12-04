@@ -28,6 +28,9 @@
 #include <linux/of_device.h>
 #include <linux/thermal.h>
 #include <linux/platform_device.h>
+#include <linux/srcu.h>
+#include <linux/cleanup.h>
+#include "../../mca_common/mca_log_lifecycle.h"
 #include <mca/platform/platform_wireless_class.h>
 #include <mca/common/mca_parse_dts.h>
 #include <mca/common/mca_event.h>
@@ -50,22 +53,56 @@
 #define MCA_LOG_TAG "mca_thermal"
 #endif
 
-static struct mca_thermal_info *g_wlscharger_thermal_info;
+static_assert(sizeof(struct mca_thermal_data) == THERMAL_MODE_MAX * sizeof(int));
+static_assert(sizeof(struct mca_wireless_thermal_data) ==
+	      THERMAL_MODE_WIRELESS_MAX * sizeof(int));
+
+static struct mca_thermal_info __rcu *g_wlscharger_thermal_info;
+static DEFINE_MUTEX(thermal_owner_lock);
+DEFINE_STATIC_SRCU(thermal_api_srcu);
+
+struct thermal_state_lock {
+	struct mca_baa_guard *guard;
+	bool held;
+};
+
+static struct thermal_state_lock thermal_state_enter(struct mca_thermal_info *info)
+{
+	struct thermal_state_lock state = { .guard = &info->state_guard };
+
+	state.held = mca_baa_guard_lock(state.guard);
+	return state;
+}
+
+DEFINE_CLASS(thermal_state, struct thermal_state_lock,
+	     mca_baa_guard_unlock(_T.guard, _T.held),
+	     thermal_state_enter(info), struct mca_thermal_info *info);
+
+static void thermal_queue(struct mca_thermal_info *info, unsigned long delay)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	if (!info->stopping)
+		schedule_delayed_work(&info->init_voter_work, delay);
+	spin_unlock_irqrestore(&info->work_lock, flags);
+}
 static void mca_charger_thermal_update_chg_curr(struct mca_thermal_info *info);
 
-static void mca_wireless_charger_thermal_handle_limit(
-	struct mca_thermal_ctrl_info *ctrl,
-	struct mca_wireless_thermal_data *data, struct mca_votable **voter)
+static void
+mca_wireless_charger_thermal_handle_limit(struct mca_thermal_info *info,
+					  struct mca_thermal_ctrl_info *ctrl,
+					  struct mca_wireless_thermal_data *data,
+					  struct mca_votable **voter)
 {
-	struct mca_thermal_info *info = g_wlscharger_thermal_info;
-	int *th_data = NULL;
+	int th_values[THERMAL_MODE_WIRELESS_MAX];
+	int *th_data = th_values;
 	int chg_curr[THERMAL_MODE_WIRELESS_MAX] = { 0 };
 	int phone_flag = 0;
 	int i;
-	static int count;
 	int thermal_level = 0;
 
-	if (!info || !ctrl)
+	if (!info || !ctrl || !data || !voter)
 		return;
 
 	if (!ctrl->voter_ok)
@@ -75,7 +112,7 @@ static void mca_wireless_charger_thermal_handle_limit(
 				ctrl->quickchg_limit_level :
 				ctrl->limit_level;
 
-	if (thermal_level > ctrl->max_level) {
+	if (thermal_level < 0 || thermal_level > ctrl->max_level) {
 		mca_log_err("thermal level invalid\n");
 		return;
 	}
@@ -101,7 +138,7 @@ static void mca_wireless_charger_thermal_handle_limit(
 		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_MAGNET_30W] =
 			ctrl->chg_curr;
 	} else {
-		th_data = &data[thermal_level - 1].wireless_bpp_in;
+		memcpy(th_values, &data[thermal_level - 1], sizeof(th_values));
 		for (i = 0; i < THERMAL_MODE_WIRELESS_MAX; i++) {
 			if (!th_data[i]) {
 				if (i > THERMAL_MODE_WIRELESS_INLIMIT)
@@ -115,16 +152,16 @@ static void mca_wireless_charger_thermal_handle_limit(
 	}
 
 	if (ctrl->wls_thermal_remove) {
-		if (!count) {
+		if (!ctrl->limit_removed) {
 			for (i = 0; i < THERMAL_MODE_WIRELESS_MAX; i++)
 				mca_vote(voter[i], "mca_wireless_thermal",
 					 false, chg_curr[i]);
-			count = 1;
+			ctrl->limit_removed = 1;
 		}
-		mca_log_err("set disable vote %d\n", count);
+		mca_log_err("set disable vote %d\n", ctrl->limit_removed);
 	} else {
-		count = 0;
-		mca_log_err("set disable vote %d\n", count);
+		ctrl->limit_removed = 0;
+		mca_log_err("set disable vote %d\n", ctrl->limit_removed);
 		for (i = 0; i < THERMAL_MODE_WIRELESS_MAX; i++) {
 			if (chg_curr[i])
 				mca_vote(voter[i], "mca_wireless_thermal", true,
@@ -139,17 +176,22 @@ static void mca_wireless_charger_thermal_handle_limit(
 
 int mca_set_wls_charger_thermal_remove(bool wls_thermal_remove)
 {
-	struct mca_thermal_info *info = g_wlscharger_thermal_info;
+	guard(srcu)(&thermal_api_srcu);
+	struct mca_thermal_info *info =
+		srcu_dereference(g_wlscharger_thermal_info, &thermal_api_srcu);
 
 	if (!info)
 		return -1;
+	CLASS(thermal_state, state_lock)(info);
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	if (wls_thermal_remove)
 		info->wireless_ctrl_info.wls_thermal_remove = true;
 	else
 		info->wireless_ctrl_info.wls_thermal_remove = false;
 
-	mca_wireless_charger_thermal_handle_limit(&info->wireless_ctrl_info,
+	mca_wireless_charger_thermal_handle_limit(info, &info->wireless_ctrl_info,
 						  info->wireless_thermal_data,
 						  info->wireless_voter);
 	mca_log_err("set wireless thermal remove %d\n",
@@ -161,10 +203,13 @@ EXPORT_SYMBOL(mca_set_wls_charger_thermal_remove);
 
 int mca_get_wls_charger_thermal_remove(bool *wls_thermal_remove)
 {
-	struct mca_thermal_info *info = g_wlscharger_thermal_info;
+	guard(srcu)(&thermal_api_srcu);
+	struct mca_thermal_info *info =
+		srcu_dereference(g_wlscharger_thermal_info, &thermal_api_srcu);
 
-	if (!info)
+	if (!info || !wls_thermal_remove)
 		return -1;
+	CLASS(thermal_state, state_lock)(info);
 
 	if (info->wireless_ctrl_info.wls_thermal_remove)
 		*wls_thermal_remove = true;
@@ -175,14 +220,18 @@ int mca_get_wls_charger_thermal_remove(bool *wls_thermal_remove)
 }
 EXPORT_SYMBOL(mca_get_wls_charger_thermal_remove);
 
-static void mca_charger_thermal_flip_handle_limit(
-	struct mca_thermal_ctrl_info *ctrl, int *data, struct mca_votable *voter)
+static void
+mca_charger_thermal_flip_handle_limit(struct mca_thermal_info *info,
+				      struct mca_thermal_ctrl_info *ctrl, int *data,
+				      struct mca_votable *voter)
 {
-	struct mca_thermal_info *info = g_wlscharger_thermal_info;
-	int thermal_level = ctrl->limit_level;
+	int thermal_level;
 	struct timespec64 ts;
 	int is_zero_speed = 0;
-	static int thermal_removed;
+
+	if (!info || !ctrl || !data || !voter)
+		return;
+	thermal_level = ctrl->limit_level;
 
 	ktime_get_boottime_ts64(&ts);
 	if ((u64)ts.tv_sec < 60) {
@@ -200,29 +249,34 @@ static void mca_charger_thermal_flip_handle_limit(
 		mca_log_err("voter is not ready\n");
 	} else if (!info->online) {
 		mca_log_err("charger is not online\n");
-	} else if (ctrl->max_level < thermal_level) {
+	} else if (thermal_level < 0 || ctrl->max_level < thermal_level ||
+		   thermal_level >= MAX_THERMAL_LEVEL) {
 		mca_log_err("thermal level invalid\n");
 	} else if (!ctrl->wls_thermal_remove) {
-		if (thermal_removed) {
-			thermal_removed = 0;
+		if (ctrl->flip_removed) {
+			ctrl->flip_removed = 0;
 			mca_log_err("wired flip thermal_removed: %d\n", 0);
 		}
 		mca_vote(voter, "mca_thermal", true, data[thermal_level]);
-	} else if (!(thermal_removed & 1)) {
+	} else if (!(ctrl->flip_removed & 1)) {
 		mca_vote(voter, "mca_thermal", false, data[thermal_level]);
-		thermal_removed = 1;
+		ctrl->flip_removed = 1;
 		mca_log_err("wired flip thermal_removed: %d\n", 1);
 	}
 }
 
-static void mca_wireless_charger_thermal_flip_handle_limit(
-	struct mca_thermal_ctrl_info *ctrl, int *data, struct mca_votable *voter)
+static void
+mca_wireless_charger_thermal_flip_handle_limit(struct mca_thermal_info *info,
+					       struct mca_thermal_ctrl_info *ctrl, int *data,
+					       struct mca_votable *voter)
 {
-	struct mca_thermal_info *info = g_wlscharger_thermal_info;
-	int thermal_level = ctrl->limit_level;
+	int thermal_level;
 	struct timespec64 ts;
 	int is_zero_speed = 0;
-	static int thermal_removed;
+
+	if (!info || !ctrl || !data || !voter)
+		return;
+	thermal_level = ctrl->limit_level;
 
 	ktime_get_boottime_ts64(&ts);
 	if ((u64)ts.tv_sec < 60) {
@@ -240,34 +294,39 @@ static void mca_wireless_charger_thermal_flip_handle_limit(
 		mca_log_err("voter is not ready\n");
 	} else if (!info->wls_online) {
 		mca_log_err("charger is not online\n");
-	} else if (ctrl->max_level < thermal_level) {
+	} else if (thermal_level < 0 || ctrl->max_level < thermal_level ||
+		   thermal_level >= MAX_THERMAL_LEVEL) {
 		mca_log_err("thermal level invalid\n");
 	} else if (!ctrl->wls_flip_thermal_remove) {
-		if (thermal_removed) {
-			thermal_removed = 0;
+		if (ctrl->flip_removed) {
+			ctrl->flip_removed = 0;
 			mca_log_err("wireless flip thermal_removed: %d\n", 0);
 		}
 		mca_vote(voter, "mca_thermal", true, data[thermal_level]);
-	} else if (!(thermal_removed & 1)) {
+	} else if (!(ctrl->flip_removed & 1)) {
 		mca_vote(voter, "mca_thermal", false, data[thermal_level]);
-		thermal_removed = 1;
+		ctrl->flip_removed = 1;
 		mca_log_err("wireless flip thermal_removed: %d\n", 1);
 	}
 }
 
-static void mca_charger_thermal_handle_limit(struct mca_thermal_ctrl_info *ctrl,
-					     struct mca_thermal_data *data,
-					     struct mca_votable **voter)
+static void
+mca_charger_thermal_handle_limit(struct mca_thermal_info *info,
+				 struct mca_thermal_ctrl_info *ctrl,
+				 struct mca_thermal_data *data, struct mca_votable **voter)
 {
-	struct mca_thermal_info *info = g_wlscharger_thermal_info;
-	int *th_data = NULL;
+	int th_values[THERMAL_MODE_MAX];
+	int *th_data = th_values;
 	int chg_curr[THERMAL_MODE_MAX] = { 0 };
 	int i;
-	static int thermal_removed;
 	struct timespec64 ts;
 	int is_zero_speed = 0;
-	int thermal_level = ctrl->limit_level;
+	int thermal_level;
 	bool cancel_iin_limit = false;
+
+	if (!info || !ctrl || !data || !voter)
+		return;
+	thermal_level = ctrl->limit_level;
 
 	ktime_get_boottime_ts64(&ts);
 	if ((u64)ts.tv_sec < 60) {
@@ -294,7 +353,7 @@ static void mca_charger_thermal_handle_limit(struct mca_thermal_ctrl_info *ctrl,
 		return;
 	}
 
-	if (thermal_level > ctrl->max_level) {
+	if (thermal_level < 0 || thermal_level > ctrl->max_level) {
 		mca_log_err("thermal level invalid\n");
 		return;
 	}
@@ -309,7 +368,7 @@ static void mca_charger_thermal_handle_limit(struct mca_thermal_ctrl_info *ctrl,
 		chg_curr[THERMAL_MODE_DIV4_SINGLE_CURR] = ctrl->chg_curr;
 		chg_curr[THERMAL_MODE_DIV4_MULTI_CURR] = ctrl->chg_curr;
 	} else {
-		th_data = &data[thermal_level - 1].buck_5v_in;
+		memcpy(th_values, &data[thermal_level - 1], sizeof(th_values));
 		for (i = THERMAL_MODE_BUCK_5V_ICH; i < THERMAL_MODE_MAX; i++) {
 			if (!th_data[i]) {
 				if (i > THERMAL_MODE_INLIMIT)
@@ -323,19 +382,19 @@ static void mca_charger_thermal_handle_limit(struct mca_thermal_ctrl_info *ctrl,
 	}
 
 	if (ctrl->wired_thermal_remove) {
-		if (!thermal_removed) {
+		if (!ctrl->limit_removed) {
 			for (i = 0; i < THERMAL_MODE_MAX; i++)
 				mca_vote(voter[i], "mca_thermal", false,
 					 chg_curr[i]);
-			thermal_removed = true;
+			ctrl->limit_removed = true;
 			mca_log_err("wired thermal_removed: %d\n",
-				    thermal_removed);
+				    ctrl->limit_removed);
 		}
 	} else {
-		if (thermal_removed) {
-			thermal_removed = false;
+		if (ctrl->limit_removed) {
+			ctrl->limit_removed = false;
 			mca_log_err("wired thermal_removed: %d\n",
-				    thermal_removed);
+				    ctrl->limit_removed);
 		}
 
 		for (i = THERMAL_MODE_BUCK_5V_ICH; i < THERMAL_MODE_MAX; i++) {
@@ -363,7 +422,7 @@ static void mca_charger_thermal_handle_limit(struct mca_thermal_ctrl_info *ctrl,
 		}
 
 		if (!cancel_iin_limit) {
-			th_data = &data[thermal_level - 1].buck_5v_in;
+			memcpy(th_values, &data[thermal_level - 1], sizeof(th_values));
 			for (i = THERMAL_MODE_BUCK_5V_IN;
 			     i <= THERMAL_MODE_INLIMIT; i++) {
 				if (th_data[i])
@@ -440,6 +499,7 @@ static ssize_t mca_charger_thermal_sysfs_show(struct device *dev,
 					  MCA_CHARGER_THERMAL_SYSFS_ATTRS_SIZE);
 	if (!attr_info || !info)
 		return -1;
+	CLASS(thermal_state, state_lock)(info);
 
 	switch (attr_info->sysfs_attr_name) {
 	case MCA_THERMAL_WIRED_CHG_CURR:
@@ -500,6 +560,9 @@ static ssize_t mca_charger_thermal_sysfs_store(struct device *dev,
 					  MCA_CHARGER_THERMAL_SYSFS_ATTRS_SIZE);
 	if (!attr_info || !info)
 		return -1;
+	CLASS(thermal_state, state_lock)(info);
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	if (!info->batt_cell_name) {
 		platform_fg_ops_get_batt_cell_info(FG_IC_MASTER,
@@ -516,16 +579,15 @@ static ssize_t mca_charger_thermal_sysfs_store(struct device *dev,
 			    strlen(sic_sellect)) != 0)
 			break;
 
-		if (sscanf(buf, "%d\n", &info->wired_ctrl_info.sic_chg_curr) !=
-		    1)
+		if (kstrtoint(skip_spaces(buf), 10, &level))
 			return -1;
+		info->wired_ctrl_info.sic_chg_curr = level;
 		info->wired_ctrl_info.sic_chg_curr /= 1000;
 		mca_log_info("set wired_chg_curr: %d\n",
 			     info->wired_ctrl_info.sic_chg_curr);
 		mca_charger_thermal_update_chg_curr(info);
-		mca_charger_thermal_handle_limit(&info->wired_ctrl_info,
-						 info->wired_thermal_data,
-						 info->wired_voter);
+		mca_charger_thermal_handle_limit(info, &info->wired_ctrl_info,
+						 info->wired_thermal_data, info->wired_voter);
 		break;
 	case MCA_THERMAL_WIRED_CHG_CURR2:
 		// Use WIRED_CHG_CURR as default if batt_cell_name is NULL
@@ -536,84 +598,87 @@ static ssize_t mca_charger_thermal_sysfs_store(struct device *dev,
 			    strlen(sic_sellect)) != 0)
 			break;
 
-		if (sscanf(buf, "%d\n", &info->wired_ctrl_info.sic_chg_curr) !=
-		    1)
+		if (kstrtoint(skip_spaces(buf), 10, &level))
 			return -1;
+		info->wired_ctrl_info.sic_chg_curr = level;
 		info->wired_ctrl_info.sic_chg_curr /= 1000;
 		mca_log_info("set wired_chg_curr2: %d\n",
 			     info->wired_ctrl_info.sic_chg_curr);
 		mca_charger_thermal_update_chg_curr(info);
-		mca_charger_thermal_handle_limit(&info->wired_ctrl_info,
-						 info->wired_thermal_data,
-						 info->wired_voter);
+		mca_charger_thermal_handle_limit(info, &info->wired_ctrl_info,
+						 info->wired_thermal_data, info->wired_voter);
 		break;
 	case MCA_THERMAL_WIRED_CTRL_LIMIT:
-		if (sscanf(buf, "%d\n", &info->wired_ctrl_info.limit_level) !=
-		    1)
+		if (kstrtoint(skip_spaces(buf), 10, &level))
 			return -1;
+		if (level < 0 || level > info->wired_ctrl_info.max_level)
+			return -EINVAL;
+		info->wired_ctrl_info.limit_level = level;
 		mca_log_info("set wired limit level %d\n",
 			     info->wired_ctrl_info.limit_level);
-		mca_charger_thermal_handle_limit(&info->wired_ctrl_info,
-						 info->wired_thermal_data,
-						 info->wired_voter);
+		mca_charger_thermal_handle_limit(info, &info->wired_ctrl_info,
+						 info->wired_thermal_data, info->wired_voter);
 		break;
 	case MCA_THERMAL_WIRED_THERMAL_REMOVE:
-		if (sscanf(buf, "%d\n",
-			   &info->wired_ctrl_info.wired_thermal_remove) != 1)
+		if (kstrtoint(skip_spaces(buf), 10, &level))
 			return -1;
+		info->wired_ctrl_info.wired_thermal_remove = level;
 		mca_log_err("set wired thermal remove: %d\n",
 			    info->wired_ctrl_info.wired_thermal_remove);
-		mca_charger_thermal_handle_limit(&info->wired_ctrl_info,
-						 info->wired_thermal_data,
-						 info->wired_voter);
+		mca_charger_thermal_handle_limit(info, &info->wired_ctrl_info,
+						 info->wired_thermal_data, info->wired_voter);
 		break;
 	case MCA_THERMAL_WIRELESS_CHG_CURR:
-		if (sscanf(buf, "%d\n", &info->wireless_ctrl_info.chg_curr) !=
-		    1)
+		if (kstrtoint(skip_spaces(buf), 10, &level))
 			return -1;
+		info->wireless_ctrl_info.chg_curr = level;
 		info->wireless_ctrl_info.chg_curr /= 1000;
 		mca_log_info("set wireless chg cur %d\n",
 			     info->wireless_ctrl_info.chg_curr);
-		mca_wireless_charger_thermal_handle_limit(
-			&info->wireless_ctrl_info, info->wireless_thermal_data,
-			info->wireless_voter);
+		mca_wireless_charger_thermal_handle_limit(info, &info->wireless_ctrl_info,
+							  info->wireless_thermal_data,
+							  info->wireless_voter);
 		break;
 	case MCA_THERMAL_WIRELESS_CTRL_LIMIT:
-		if (sscanf(buf, "%d\n",
-			   &info->wireless_ctrl_info.limit_level) != 1)
+		if (kstrtoint(skip_spaces(buf), 10, &level))
 			return -1;
+		if (level < 0 || level > info->wireless_ctrl_info.max_level)
+			return -EINVAL;
+		info->wireless_ctrl_info.limit_level = level;
 		mca_log_info("set wireless limit level %d\n",
 			     info->wireless_ctrl_info.limit_level);
-		mca_wireless_charger_thermal_handle_limit(
-			&info->wireless_ctrl_info, info->wireless_thermal_data,
-			info->wireless_voter);
+		mca_wireless_charger_thermal_handle_limit(info, &info->wireless_ctrl_info,
+							  info->wireless_thermal_data,
+							  info->wireless_voter);
 		break;
 	case MCA_THERMAL_WIRELESS_QUICK_CHG_CTRL_LIMIT:
-		if (sscanf(buf, "%d\n",
-			   &info->wireless_ctrl_info.quickchg_limit_level) != 1)
+		if (kstrtoint(skip_spaces(buf), 10, &level))
 			return -1;
+		if (level < 0 || level > info->wireless_ctrl_info.max_level)
+			return -EINVAL;
+		info->wireless_ctrl_info.quickchg_limit_level = level;
 		mca_log_info("set wireless limit level %d\n",
 			     info->wireless_ctrl_info.quickchg_limit_level);
-		mca_wireless_charger_thermal_handle_limit(
-			&info->wireless_ctrl_info, info->wireless_thermal_data,
-			info->wireless_voter);
+		mca_wireless_charger_thermal_handle_limit(info, &info->wireless_ctrl_info,
+							  info->wireless_thermal_data,
+							  info->wireless_voter);
 		break;
 	case MCA_THERMAL_WIRELESS_MAG_CTRL_LIMIT:
-		if (sscanf(buf, "%d\n", &level) != 1)
+		if (kstrtoint(skip_spaces(buf), 10, &level))
 			return -1;
 		WRITE_ONCE(info->wireless_ctrl_info.magnet_limit_level, level);
 		/* Haotian's disabled magnetic policy caches the level without voting. */
 		mca_log_info("set wireless mag limit level %d\n", level);
 		break;
 	case MCA_THERMAL_WIRELESS_THERMAL_REMOVE:
-		if (sscanf(buf, "%d\n",
-			   &info->wireless_ctrl_info.wls_thermal_remove) != 1)
+		if (kstrtoint(skip_spaces(buf), 10, &level))
 			return -1;
+		info->wireless_ctrl_info.wls_thermal_remove = level;
 		mca_log_err("set wireless thermal remove: %d\n",
 			    info->wireless_ctrl_info.wls_thermal_remove);
-		mca_wireless_charger_thermal_handle_limit(
-			&info->wireless_ctrl_info, info->wireless_thermal_data,
-			info->wireless_voter);
+		mca_wireless_charger_thermal_handle_limit(info, &info->wireless_ctrl_info,
+							  info->wireless_thermal_data,
+							  info->wireless_voter);
 		break;
 	default:
 		break;
@@ -760,38 +825,41 @@ static int mca_charger_thermal_parse_data(const char *name,
 	return 0;
 }
 
-static void mca_charger_thermal_flip_parse_data(const char *name,
-						struct device_node *node,
-						int *data, int *max_level)
+static int mca_charger_thermal_flip_parse_data(const char *name,
+					       struct device_node *node,
+					       int *data, int *max_level)
 {
 	int i;
 
-	mca_parse_dts_u32_array(node, name, data, MAX_THERMAL_LEVEL);
+	if (mca_parse_dts_u32_array(node, name, data, MAX_THERMAL_LEVEL))
+		return -EINVAL;
 	for (i = 0; i < MAX_THERMAL_LEVEL; i++)
 		mca_log_err("thermal:%d flip curr:%d", i, data[i]);
 
 	*max_level = MAX_THERMAL_LEVEL - 1;
+	return 0;
 }
 
-static void mca_charger_thermal_parse_dt(struct mca_thermal_info *info)
+static int mca_charger_thermal_parse_dt(struct mca_thermal_info *info)
 {
 	struct device_node *node = info->dev->of_node;
 
 	if (!node)
-		return;
+		return -EINVAL;
 
 	mca_parse_dts_u32(node, "support_wireless", &info->support_wireless, 0);
 	info->support_base_flip =
 		of_property_read_bool(node, "support-base-flip");
 	if (info->support_base_flip) {
-		mca_charger_thermal_flip_parse_data(
-			"wired_flip_thermal", node,
-			info->wired_flip_thermal_data,
-			&info->wired_ctrl_info.max_level);
-		mca_charger_thermal_flip_parse_data(
-			"wireless_flip_thermal", node,
-			info->wireless_flip_thermal_data,
-			&info->wireless_ctrl_info.max_level);
+		if (mca_charger_thermal_flip_parse_data("wired_flip_thermal", node,
+							info->wired_flip_thermal_data,
+							&info->wired_ctrl_info.max_level))
+			return -EINVAL;
+		if (info->support_wireless &&
+		    mca_charger_thermal_flip_parse_data("wireless_flip_thermal", node,
+							info->wireless_flip_thermal_data,
+							&info->wireless_ctrl_info.max_level))
+			return -EINVAL;
 	}
 	mca_parse_dts_u32(node, "wireless_phone_level",
 			  &info->wireless_phone_level, 12);
@@ -800,7 +868,7 @@ static void mca_charger_thermal_parse_dt(struct mca_thermal_info *info)
 					   info->wired_thermal_data,
 					   &info->wired_ctrl_info.max_level)) {
 		mca_log_err("parse wire thermal failed\n");
-		return;
+		return -EINVAL;
 	}
 
 	if (info->support_wireless) {
@@ -809,8 +877,15 @@ static void mca_charger_thermal_parse_dt(struct mca_thermal_info *info)
 			    info->wireless_thermal_data,
 			    &info->wireless_ctrl_info.max_level)) {
 			mca_log_err("parse wireless thermal failed\n");
-			return;
+			return -EINVAL;
 		}
+	}
+
+	if (info->support_base_flip) {
+		info->wired_ctrl_info.max_level =
+			min(info->wired_ctrl_info.max_level, MAX_THERMAL_LEVEL - 1);
+		info->wireless_ctrl_info.max_level =
+			min(info->wireless_ctrl_info.max_level, MAX_THERMAL_LEVEL - 1);
 	}
 
 	info->wired_sic_count = of_property_read_string_array(
@@ -818,12 +893,13 @@ static void mca_charger_thermal_parse_dt(struct mca_thermal_info *info)
 		BATT_CELL_SELECT_MAX);
 	if (info->wired_sic_count < 0) {
 		mca_log_err("get wired_sic_select count failed\n");
-		return;
+		info->wired_sic_count = 0;
 	}
 	for (int i = 0; i < info->wired_sic_count; i++) {
 		mca_log_err("wired_sic_select[%d] = %s\n", i,
 			    info->wired_sic_select[i]);
 	}
+	return 0;
 }
 
 static int mca_charger_thermal_init_wired_voter(struct mca_thermal_info *info)
@@ -836,6 +912,8 @@ static int mca_charger_thermal_init_wired_voter(struct mca_thermal_info *info)
 	if (!info->wired_voter[THERMAL_MODE_BUCK_5V_IN])
 		goto out;
 	info->flip_voter = mca_find_votable("thermal_flip");
+	if (info->support_base_flip && !info->flip_voter)
+		goto out;
 	info->wired_voter[THERMAL_MODE_BUCK_5V_ICH] =
 		mca_find_votable("buck_5v_ich");
 	if (!info->wired_voter[THERMAL_MODE_BUCK_5V_ICH])
@@ -893,6 +971,8 @@ mca_charger_thermal_init_wireless_voter(struct mca_thermal_info *info)
 	if (!info->wireless_voter[THERMAL_MODE_WIRELESS_BPP_IN])
 		goto out;
 	info->wls_flip_voter = mca_find_votable("wls_thermal_flip");
+	if (info->support_base_flip && !info->wls_flip_voter)
+		goto out;
 	info->wireless_voter[THERMAL_MODE_WIRELESS_BPPQC2_IN] =
 		mca_find_votable("wireless_bppqc2_in");
 	if (!info->wireless_voter[THERMAL_MODE_WIRELESS_BPPQC2_IN])
@@ -943,30 +1023,32 @@ static void mca_charger_thermal_init_voter_work(struct work_struct *work)
 {
 	struct mca_thermal_info *info = container_of(
 		work, struct mca_thermal_info, init_voter_work.work);
-	int ret = 0;
+	int ret = 0, wireless_ret;
+
+	CLASS(thermal_state, state_lock)(info);
+	if (READ_ONCE(info->stopping))
+		return;
 
 	if (!info->wired_ctrl_info.voter_ok) {
 		ret = mca_charger_thermal_init_wired_voter(info);
 		if (!ret)
-			mca_charger_thermal_handle_limit(
-				&info->wired_ctrl_info,
-				info->wired_thermal_data, info->wired_voter);
+			mca_charger_thermal_handle_limit(info, &info->wired_ctrl_info,
+							 info->wired_thermal_data,
+							 info->wired_voter);
 	}
 
-	if (info->support_wireless) {
-		if (info->wireless_ctrl_info.voter_ok)
-			return;
-		ret |= mca_charger_thermal_init_wireless_voter(info);
-		if (!ret)
-			mca_wireless_charger_thermal_handle_limit(
-				&info->wireless_ctrl_info,
-				info->wireless_thermal_data,
-				info->wireless_voter);
+	if (info->support_wireless && !info->wireless_ctrl_info.voter_ok) {
+		wireless_ret = mca_charger_thermal_init_wireless_voter(info);
+		ret |= wireless_ret;
+		if (!wireless_ret)
+			mca_wireless_charger_thermal_handle_limit(info,
+								  &info->wireless_ctrl_info,
+								  info->wireless_thermal_data,
+								  info->wireless_voter);
 	}
 
 	if (ret)
-		schedule_delayed_work(&info->init_voter_work,
-				      msecs_to_jiffies(1000));
+		thermal_queue(info, msecs_to_jiffies(1000));
 }
 
 static int mca_charger_thermal_get_max_level(struct thermal_cooling_device *tcd,
@@ -976,8 +1058,9 @@ static int mca_charger_thermal_get_max_level(struct thermal_cooling_device *tcd,
 
 	if (!info)
 		return -1;
+	CLASS(thermal_state, state_lock)(info);
 
-	*state = info->wired_ctrl_info.max_level + 1;
+	*state = info->wired_ctrl_info.max_level;
 
 	return 0;
 }
@@ -989,6 +1072,7 @@ static int mca_charger_thermal_get_cur_level(struct thermal_cooling_device *tcd,
 
 	if (!info)
 		return -1;
+	CLASS(thermal_state, state_lock)(info);
 
 	*state = info->wired_ctrl_info.limit_level;
 
@@ -1002,17 +1086,21 @@ static int mca_charger_thermal_set_cur_level(struct thermal_cooling_device *tcd,
 
 	if (!info)
 		return -1;
+	CLASS(thermal_state, state_lock)(info);
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
-	info->wired_ctrl_info.limit_level = (int)state;
+	if (state > info->wired_ctrl_info.max_level)
+		return -EINVAL;
+	info->wired_ctrl_info.limit_level = state;
 
 	if (info->support_base_flip)
-		mca_charger_thermal_flip_handle_limit(
-			&info->wired_ctrl_info,
-			info->wired_flip_thermal_data, info->flip_voter);
+		mca_charger_thermal_flip_handle_limit(info, &info->wired_ctrl_info,
+						      info->wired_flip_thermal_data,
+						      info->flip_voter);
 	else
-		mca_charger_thermal_handle_limit(&info->wired_ctrl_info,
-						 info->wired_thermal_data,
-						 info->wired_voter);
+		mca_charger_thermal_handle_limit(info, &info->wired_ctrl_info,
+						 info->wired_thermal_data, info->wired_voter);
 
 	mca_log_info("set wired level %lu\n", state);
 
@@ -1032,17 +1120,19 @@ static int mca_charger_thermal_wls_super_sts_callback(void *data,
 
 	if (!data)
 		return -1;
+	CLASS(thermal_state, state_lock)(info);
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	info->smartchg_data.wls_super_sts = effective_result;
 	if (info->support_base_flip)
-		mca_wireless_charger_thermal_flip_handle_limit(
-			&info->wireless_ctrl_info,
-			info->wireless_flip_thermal_data,
-			info->wls_flip_voter);
+		mca_wireless_charger_thermal_flip_handle_limit(info, &info->wireless_ctrl_info,
+							       info->wireless_flip_thermal_data,
+							       info->wls_flip_voter);
 	else
-		mca_wireless_charger_thermal_handle_limit(
-			&info->wireless_ctrl_info,
-			info->wireless_thermal_data, info->wireless_voter);
+		mca_wireless_charger_thermal_handle_limit(info, &info->wireless_ctrl_info,
+							  info->wireless_thermal_data,
+							  info->wireless_voter);
 	mca_log_info("effective_result: %d\n", effective_result);
 
 	return 0;
@@ -1058,6 +1148,7 @@ static void mca_charger_thermal_update_chg_curr(struct mca_thermal_info *info)
 {
 	if (!info->wired_ctrl_info.sic_chg_curr &&
 	    !info->wired_ctrl_info.sic_init_fcc) {
+		info->wired_ctrl_info.chg_curr = 0;
 		mca_log_info("invalid chg_curr\n");
 		return;
 	}
@@ -1111,9 +1202,9 @@ mca_charger_thermal_sic_initial_chg_curr(struct mca_thermal_info *info)
 		}
 
 		if (info->online)
-			mca_charger_thermal_handle_limit(
-				&info->wired_ctrl_info,
-				info->wired_thermal_data, info->wired_voter);
+			mca_charger_thermal_handle_limit(info, &info->wired_ctrl_info,
+							 info->wired_thermal_data,
+							 info->wired_voter);
 
 	} else if (info->real_type == XM_CHARGER_TYPE_HVDCP3P5 ||
 		   info->real_type == XM_CHARGER_TYPE_HVDCP3_B ||
@@ -1121,9 +1212,9 @@ mca_charger_thermal_sic_initial_chg_curr(struct mca_thermal_info *info)
 		info->wired_ctrl_info.sic_init_fcc = QC_27W_SIC_INIT_FCC;
 		mca_charger_thermal_update_chg_curr(info);
 		if (info->online)
-			mca_charger_thermal_handle_limit(
-				&info->wired_ctrl_info,
-				info->wired_thermal_data, info->wired_voter);
+			mca_charger_thermal_handle_limit(info, &info->wired_ctrl_info,
+							 info->wired_thermal_data,
+							 info->wired_voter);
 		mca_log_info("QC3.0 sic_init_fcc %d\n",
 			     info->wired_ctrl_info.sic_init_fcc);
 	} else {
@@ -1171,6 +1262,9 @@ static int mca_charger_thermal_process_event(int event, int value, void *data)
 
 	if (!data)
 		return -1;
+	CLASS(thermal_state, state_lock)(info);
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_info("receive event %d, value %d\n", event, value);
 	switch (event) {
@@ -1178,9 +1272,9 @@ static int mca_charger_thermal_process_event(int event, int value, void *data)
 	case MCA_EVENT_USB_DISCONNECT:
 		info->online = value;
 		if (info->online)
-			mca_charger_thermal_handle_limit(
-				&info->wired_ctrl_info,
-				info->wired_thermal_data, info->wired_voter);
+			mca_charger_thermal_handle_limit(info, &info->wired_ctrl_info,
+							 info->wired_thermal_data,
+							 info->wired_voter);
 		else
 			mca_charger_thermal_poweroff_clear_voter(info);
 		break;
@@ -1196,10 +1290,10 @@ static int mca_charger_thermal_process_event(int event, int value, void *data)
 		break;
 	case MCA_EVENT_WIRELESS_EPP_MODE:
 		if (info->wls_online)
-			mca_wireless_charger_thermal_handle_limit(
-				&info->wireless_ctrl_info,
-				info->wireless_thermal_data,
-				info->wireless_voter);
+			mca_wireless_charger_thermal_handle_limit(info,
+								  &info->wireless_ctrl_info,
+								  info->wireless_thermal_data,
+								  info->wireless_voter);
 		break;
 	default:
 		break;
@@ -1220,6 +1314,7 @@ static int mca_charge_thermal_dump_log_context(void *data, char *buf, int size)
 	if (!data)
 		return snprintf(buf, size, "%-5d%-8d%-6d%-7d%-9d", -1, -1, -1,
 				-1, -1);
+	CLASS(thermal_state, state_lock)(info);
 
 	return snprintf(buf, size, "%-5d%-8d%-6d%-7d%-9d",
 			info->wired_ctrl_info.limit_level,
@@ -1234,59 +1329,98 @@ static struct mca_log_charge_log_ops g_mca_thermal_log_ops = {
 	.dump_log_context = mca_charge_thermal_dump_log_context,
 };
 
+static void mca_charger_thermal_cleanup(struct mca_thermal_info *info)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	WRITE_ONCE(info->stopping, true);
+	spin_unlock_irqrestore(&info->work_lock, flags);
+	if (info->published) {
+		rcu_assign_pointer(g_wlscharger_thermal_info, NULL);
+		synchronize_srcu(&thermal_api_srcu);
+	}
+	if (info->tcd)
+		thermal_cooling_device_unregister(info->tcd);
+	if (info->sysfs_registered)
+		mca_charger_thermal_remove_group(info->dev);
+	if (info->log_registered)
+		mca_log_charge_log_unregister(MCA_CHARGE_LOG_ID_THERMAL, info);
+	if (info->smart_registered)
+		mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_THERMAL, info);
+	if (info->strategy_registered)
+		mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_THERMAL, info);
+	cancel_delayed_work_sync(&info->init_voter_work);
+}
+
 static int mca_charger_thermal_probe(struct platform_device *pdev)
 {
 	struct mca_thermal_info *info;
+	struct mca_smartchg_if_ops smart_ops = g_thermal_smartchg_if_ops;
 	int ret;
+	bool retry;
 
-	mca_log_info("probe begin\n");
+	guard(mutex)(&thermal_owner_lock);
+	if (rcu_access_pointer(g_wlscharger_thermal_info))
+		return -EBUSY;
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
-	if (!info) {
-		mca_log_err("out of memory\n");
+	if (!info)
 		return -ENOMEM;
-	}
-
 	info->dev = &pdev->dev;
+	mca_baa_guard_init(&info->state_guard);
+	spin_lock_init(&info->work_lock);
+	INIT_DELAYED_WORK(&info->init_voter_work, mca_charger_thermal_init_voter_work);
 	platform_set_drvdata(pdev, info);
-	mca_charger_thermal_parse_dt(info);
-	INIT_DELAYED_WORK(&info->init_voter_work,
-			  mca_charger_thermal_init_voter_work);
-	mca_charger_thermal_create_group(info->dev);
-
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_THERMAL,
-					mca_charger_thermal_process_event, NULL,
-					NULL, info);
-
+	ret = mca_charger_thermal_parse_dt(info);
+	if (ret)
+		goto err;
 	ret = mca_charger_thermal_init_wired_voter(info);
 	if (info->support_wireless)
 		ret |= mca_charger_thermal_init_wireless_voter(info);
-	if (ret)
-		schedule_delayed_work(&info->init_voter_work,
-				      msecs_to_jiffies(1000));
-
-	info->tcd = devm_thermal_of_cooling_device_register(
-		info->dev, info->dev->of_node, "battery", info,
-		&g_mca_charger_tcd_ops);
+	retry = ret != 0;
+	info->tcd = thermal_of_cooling_device_register(info->dev->of_node,
+						       "battery", info, &g_mca_charger_tcd_ops);
 	if (IS_ERR_OR_NULL(info->tcd)) {
-		mca_log_err("register cooling device failed\n");
-		return -1;
+		ret = info->tcd ? PTR_ERR(info->tcd) : -ENODEV;
+		info->tcd = NULL;
+		goto err;
 	}
-	g_thermal_smartchg_if_ops.data = info;
-	(void)mca_smartchg_if_ops_register(&g_thermal_smartchg_if_ops);
-	g_wlscharger_thermal_info = info;
-	mca_log_charge_log_register(MCA_CHARGE_LOG_ID_THERMAL,
-				    &g_mca_thermal_log_ops, info);
+	ret = mca_charger_thermal_create_group(info->dev);
+	if (ret)
+		goto err;
+	info->sysfs_registered = true;
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_THERMAL,
+					mca_charger_thermal_process_event, NULL, NULL, info);
+	if (ret)
+		goto err;
+	info->strategy_registered = true;
+	smart_ops.data = info;
+	ret = mca_smartchg_if_ops_register(&smart_ops);
+	if (ret)
+		goto err;
+	info->smart_registered = true;
+	mca_log_charge_log_register(MCA_CHARGE_LOG_ID_THERMAL, &g_mca_thermal_log_ops, info);
+	info->log_registered = true;
+	rcu_assign_pointer(g_wlscharger_thermal_info, info);
+	info->published = true;
+	if (retry)
+		thermal_queue(info, msecs_to_jiffies(1000));
 	mca_log_err("probe end\n");
-
 	return 0;
+err:
+	mca_charger_thermal_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
+	return ret;
 }
 
 static int mca_charger_thermal_remove(struct platform_device *pdev)
 {
-	void *info = platform_get_drvdata(pdev);
+	struct mca_thermal_info *info = platform_get_drvdata(pdev);
 
-	mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_THERMAL, info);
-	mca_charger_thermal_remove_group(&pdev->dev);
+	guard(mutex)(&thermal_owner_lock);
+	if (info)
+		mca_charger_thermal_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

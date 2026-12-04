@@ -22,6 +22,8 @@ struct strategy_fg_class_ops {
 	int (*strategy_fg_get_dc)(void *data, int *);
 	int (*strategy_fg_get_rm)(void *data, int *);
 	int (*strategy_fg_get_fcc)(void *data, int *);
+	int (*strategy_fg_get_comp_fcc)(void *data, int *);
+	int (*strategy_fg_get_comp_rm)(void *data, int *);
 	int (*strategy_fg_is_chip_ok)(void *data);
 	int (*strategy_fg_get_health)(void *data, int *);
 	int (*strategy_fg_get_first_termination)(void *data, int *);
@@ -30,6 +32,8 @@ struct strategy_fg_class_ops {
 	int (*strategy_fg_get_thermal_temperature)(void *data, int *);
 	int (*strategy_fg_get_soh)(void *data, int *);
 	int (*strategy_fg_get_temp_offset_flag)(void *data, int *);
+	int (*strategy_fg_set_allow_new_soc_smooth)(void *data, int allow);
+	int (*strategy_fg_set_dynamic_fv)(void *data, int fv);
 };
 
 struct strategy_fg_class_info {
@@ -57,6 +61,8 @@ int strategy_class_fg_get_authentic(bool *authentic);
 int strategy_class_fg_get_dc(int *dc);
 int strategy_class_fg_get_rm(int *rm);
 int strategy_class_fg_get_fcc(int *fcc);
+int strategy_class_fg_get_comp_fcc(int *fcc);
+int strategy_class_fg_get_comp_rm(int *rm);
 int strategy_class_fg_is_chip_ok(void);
 int strategy_class_fg_get_health(int *health);
 int strategy_class_fg_get_first_termination(int *value);
@@ -65,5 +71,7 @@ int strategy_class_fg_dual_is_chip_ok(int index);
 int strategy_class_fg_ops_get_thermal_temperature(int * temp);
 int strategy_class_fg_get_soh(int * soh);
 int strategy_class_fg_get_temp_offset_flag(int *flag);
+int strategy_class_fg_set_allow_new_soc_smooth(int allow);
+int strategy_class_fg_set_dynamic_fv(int fv);
 
 #endif /* _MCA_STRATEGY_STRATEGY_FG_CLASS_H_ */

@@ -125,6 +125,11 @@ struct mca_smartchg_data {
 };
 
 struct strategy_buckchg_dev {
+	/* Serializes work admission with teardown. */
+	spinlock_t work_lock;
+	bool stopping;
+	bool panel_registered;
+	bool thermal_registered;
 	struct device *dev;
 	int strategy_init_done;
 	/* dt config */
@@ -149,6 +154,8 @@ struct strategy_buckchg_dev {
 	unsigned int chg_sdp;
 	unsigned int chg_float;
 	unsigned int chg_batt_auth_failed;
+	int support_pps_100w;
+	int drop_fv_cycle;
 	unsigned int ffc_temp_low;
 	unsigned int ffc_temp_high;
 	int pmic_fv_compensation;
@@ -254,6 +261,7 @@ struct strategy_buckchg_dev {
 	bool cp_i2c_err_voted;
 	int aicl_vbus_cache;
 	int aicl_cont_thd_cache;
+	int batt_emerg;
 };
 
 #endif /*__MCA_STRATEGY_BUCKCHG_H__ */

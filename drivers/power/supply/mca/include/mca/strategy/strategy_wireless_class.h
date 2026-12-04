@@ -40,7 +40,6 @@ void strategy_class_wireless_op_get_rx_iout_limit(int *rx_iout_limit_ma);
 #define WLS_SSDEV_POWER_MAX_30W		30
 #define WLS_SSDEV_POWER_MAX_50W		50
 #define WLS_SSDEV_POWER_MAX_80W		80
-#define ADAPTER_MAX	8
 
 int mca_wireless_rev_set_wired_chg_ok(bool ok);
 int mca_wireless_rev_enable_reverse_charge(bool enable);

@@ -110,6 +110,8 @@ struct strategy_fg_cfg {
 	int adapt_power;
 	int support_dtpt;
 	int design_capacity;
+	int capacity_comp;
+	int drop_fv_cycle;
 	int terminated_by_cp;
 
 	const char *model_name;
@@ -118,6 +120,8 @@ struct strategy_fg_cfg {
 	struct strategy_fg_soc_decimal soc_decimal[SOC_DECIMAL_MAX_LEVEL];
 	struct lossless_rechg_cfg rechg_cfg;
 	int support_lossless_rechg;
+	bool support_lossless_curr_limit;
+	int lossless_curr_limit;
 	int extreme_cold_para_size;
 	struct fg_extreme_cold_para extreme_cold_para[FG_EXTREME_COLD_MAX_GROUP];
 	int support_base_flip;
@@ -129,6 +133,10 @@ struct strategy_fg_cfg {
 	int show_model_by_country;
 	int support_nvt1000_ota;
 	bool support_qbg;
+	int vterm_delta;
+	int clear_CC_per_hundred;
+	int support_fast_mode_when_charging;
+	int fast_mode_charging_times;
 };
 
 struct term_volt_cfg {
@@ -165,7 +173,24 @@ struct strategy_fg_smooth {
 	int dischg_smooth_high_temp_unit[VOL_SMOOTH_LEN][CURR_SMOOTH_LEN];
 };
 
+struct strategy_fg_new_soc {
+	time64_t start_time;
+	int remove_raw_soc;
+	int remove_ui_soc;
+	bool timer_started;
+	bool last_power_present;
+	bool first_update;
+	bool in_smooth_charging;
+};
+
 struct strategy_fg {
+	/* Serializes work admission with teardown. */
+	spinlock_t work_lock;
+	bool stopping;
+	bool sysfs_registered;
+	bool panel_registered;
+	bool thermal_registered;
+	bool reboot_registered;
 	struct device *dev;
 
 	struct delayed_work monitor_work;
@@ -177,6 +202,7 @@ struct strategy_fg {
 	struct delayed_work ota_update_work;
 	struct delayed_work batt_abnormal_dfx_work;
 	struct delayed_work reset_default_work;
+	struct delayed_work batt_overvoltage_dfx_work;
 
 	struct notifier_block panel_nb;
 	struct notifier_block thermal_board_nb;
@@ -208,6 +234,7 @@ struct strategy_fg {
 	struct mca_votable *charge_limit_voter;
 	struct mca_votable *flip_charge_curr_voter;
 	struct mca_votable *buck_input_voter;
+	struct mca_votable *input_suspend_voter;
 
 	int batt_current;
 	int batt_current_mean;
@@ -276,6 +303,7 @@ struct strategy_fg {
 	int cyclecount_hundred;
 	int calibration_temp;
 	bool start_force_full;
+	bool support_normal_force_full;
 	bool power_present;
 	bool resume_update_soc;
 	bool boot_update_soc;
@@ -302,6 +330,46 @@ struct strategy_fg {
 	bool support_battery_date;
 	bool temp_offset_force;
 	int temp_offset_flag_val;
+	/* Diagnostic history belongs to this FG instance. */
+	time64_t dfx_not_stop_time;
+	time64_t dfx_rechg_time;
+	time64_t dfx_capacity_time;
+	int dfx_last_rm;
+	int dfx_last_fcc;
+	bool dfx_soc_valid;
+	int dfx_last_ui_soc;
+	int dfx_last_rsoc;
+	int dfx_last_csd_flag;
+	int dfx_last_isc_level;
+	bool dfx_abnormal_valid;
+	int dfx_last_cov;
+	int dfx_last_hcov;
+	int dfx_last_occ;
+	int dfx_last_hocc;
+	int dfx_last_vfloat;
+	int dfx_ov_count;
+	int dfx_ov_reports;
+	bool dfx_ov_active;
+	time64_t dfx_fv_drop_time;
+	bool dfx_fv_drop;
+	bool dfx_stopping;
+	bool support_new_soc_smooth;
+	int allow_new_soc_smooth;
+	bool new_soc_smooth_active;
+	struct strategy_fg_new_soc new_soc;
+	int chg_done_cnt;
+	time64_t charging_done_time;
+	bool check_soc_smooth_flag;
+	bool start_pmic_chg_flag;
+	time64_t start_pmic_chg_time;
+	bool need_lossless_recharge;
+	struct mutex batt_emerg_lock;
+	int batt_emerg_status;
+	bool batt_emerg_update;
+	bool batt_emerg_load_pending;
+	struct mutex fast_mode_lock;
+	bool fast_mode_stopping;
+	u8 batt_emerg_sn[33];
 };
 
 enum fg_auth_attr_list {
@@ -329,6 +397,7 @@ enum fg_auth_attr_list {
 	FG_PROP_CALC_RVALUE,
 	FG_PROP_MANUFACTURING_DATE,
 	FG_PROP_FIRST_USAGE_DATE,
+	FG_PROP_BATT_EMERG = 26,
 };
 
 void strategy_fg_record_volt_mean(struct strategy_fg *fg);

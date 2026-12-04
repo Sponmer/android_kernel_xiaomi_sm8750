@@ -111,6 +111,9 @@ struct sc8581_fsw_cfg {
 };
 
 struct sc8581_device {
+	bool irq_requested;
+	bool irq_wake_enabled;
+	bool ops_registered;
 	struct i2c_client *client;
 	struct device *dev;
 	struct device *sysfs_dev;

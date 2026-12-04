@@ -58,6 +58,12 @@ union charger_abnormal_info {
 };
 
 struct business_charger {
+	/* Serializes delayed work admission with teardown. */
+	spinlock_t work_lock;
+	bool stopping;
+	bool sysfs_registered;
+	unsigned long notifier_mask;
+	struct task_struct *event_thread;
 	struct device *dev;
 	struct chg_dt_props dt;
 	struct usb_psy_info *usb_psy_info;
@@ -100,6 +106,7 @@ struct business_charger {
 	int wls_support;
 	ktime_t disconnect_time;
 	bool enable_broken_charge_check;
+	bool keep_report_max_power;
 };
 
 #endif /* __CHARGER_CORE_H__ */

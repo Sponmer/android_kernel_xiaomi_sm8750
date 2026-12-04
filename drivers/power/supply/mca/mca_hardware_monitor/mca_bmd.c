@@ -71,6 +71,9 @@ struct mca_bmd_dev {
 	bool batt_missing;
 	int fake_batt;
 	int fg_type;
+	bool strategy_registered;
+	bool sysfs_registered;
+	int resource_retry;
 };
 
 enum bmd_scheme {
@@ -80,8 +83,6 @@ enum bmd_scheme {
 	IIC_SCHEME,
 	MAX_SCHEME,
 };
-
-static int g_request_hw_resource_retry_count;
 
 static bool mca_bmd_get_btb_status(struct mca_bmd_dev *info, int index)
 {
@@ -263,7 +264,7 @@ static void mca_bmd_request_hw_resource_work(struct work_struct *work)
 			continue;
 		}
 
-		ret = gpio_request(info->bmd_scheme[i].gpio, "btb_gpio");
+		ret = devm_gpio_request(info->dev, info->bmd_scheme[i].gpio, "btb_gpio");
 		if (ret) {
 			info->bmd_scheme[i].cfg_failed = true;
 			need_retry = true;
@@ -280,14 +281,14 @@ static void mca_bmd_request_hw_resource_work(struct work_struct *work)
 	}
 
 	if (need_retry &&
-	    g_request_hw_resource_retry_count < REQUEST_HW_RESOURCE_RETRY_MAX) {
-		g_request_hw_resource_retry_count++;
+	    info->resource_retry < REQUEST_HW_RESOURCE_RETRY_MAX) {
+		info->resource_retry++;
 		schedule_delayed_work(
 			&info->request_hw_resource_work,
 			msecs_to_jiffies(REQUEST_HW_RESOURCE_RETRY_MS));
 	}
 	mca_log_err("retry bmd resource request %d\n",
-		    g_request_hw_resource_retry_count);
+		    info->resource_retry);
 }
 
 static int mca_bmd_process_event(int event, int value, void *data)
@@ -340,6 +341,8 @@ static int mca_bmd_parse_dt(struct mca_bmd_dev *info)
 		case ADC_SCHEME:
 			info->bmd_scheme[i].channel =
 				devm_iio_channel_get(info->dev, "btb_adc");
+			if (IS_ERR(info->bmd_scheme[i].channel))
+				return PTR_ERR(info->bmd_scheme[i].channel);
 			info->bmd_scheme[i].cfg_failed = false;
 			break;
 		case GPIO_SCHEME:
@@ -351,8 +354,8 @@ static int mca_bmd_parse_dt(struct mca_bmd_dev *info)
 				info->bmd_scheme[i].cfg_failed = true;
 				break;
 			}
-			ret = gpio_request(info->bmd_scheme[i].gpio,
-					   "btb_gpio");
+			ret = devm_gpio_request(info->dev, info->bmd_scheme[i].gpio,
+						"btb_gpio");
 			if (ret) {
 				info->bmd_scheme[i].cfg_failed = true;
 				mca_log_err(
@@ -444,6 +447,18 @@ static int btb_sysfs_create_group(struct device *dev)
 					   &btb_sysfs_attr_group);
 }
 
+static void mca_bmd_cleanup(struct mca_bmd_dev *info)
+{
+	if (info->sysfs_registered)
+		mca_sysfs_remove_link_group(SYSFS_DEV_5, "bmd", info->dev,
+					    &btb_sysfs_attr_group);
+	if (info->strategy_registered)
+		mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_BMD, info);
+	cancel_delayed_work_sync(&info->monitor_bmd_work);
+	cancel_delayed_work_sync(&info->request_hw_resource_work);
+	cancel_delayed_work_sync(&info->delay_report_bmd_sts_work);
+}
+
 static int mca_bmd_probe(struct platform_device *pdev)
 {
 	struct mca_bmd_dev *info;
@@ -462,6 +477,7 @@ static int mca_bmd_probe(struct platform_device *pdev)
 	info->dev = &pdev->dev;
 	platform_set_drvdata(pdev, info);
 
+	INIT_DELAYED_WORK(&info->monitor_bmd_work, mca_bmd_monitor_workfunc);
 	INIT_DELAYED_WORK(&info->request_hw_resource_work,
 			  mca_bmd_request_hw_resource_work);
 	INIT_DELAYED_WORK(&info->delay_report_bmd_sts_work,
@@ -470,7 +486,7 @@ static int mca_bmd_probe(struct platform_device *pdev)
 	ret = mca_bmd_parse_dt(info);
 	if (ret) {
 		mca_log_err("parse dt faile\n");
-		return -1;
+		goto err_cleanup;
 	}
 
 	for (i = 0; i < MAX_BTB; i++)
@@ -481,14 +497,19 @@ static int mca_bmd_probe(struct platform_device *pdev)
 			&info->request_hw_resource_work,
 			msecs_to_jiffies(REQUEST_HW_RESOURCE_RETRY_MS));
 
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_BMD,
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_BMD,
 					mca_bmd_process_event, mca_bmd_get_status,
 					NULL, info);
+	if (ret)
+		goto err_cleanup;
+	info->strategy_registered = true;
 
 	info->batt_missing = 0;
-	INIT_DELAYED_WORK(&info->monitor_bmd_work, mca_bmd_monitor_workfunc);
 
-	btb_sysfs_create_group(info->dev);
+	ret = btb_sysfs_create_group(info->dev);
+	if (ret)
+		goto err_cleanup;
+	info->sysfs_registered = true;
 
 	schedule_delayed_work(&info->delay_report_bmd_sts_work,
 			      msecs_to_jiffies(DELAY_REPORT_BMD_STS_MS));
@@ -502,10 +523,17 @@ static int mca_bmd_probe(struct platform_device *pdev)
 
 	mca_log_err("%s success\n", __func__);
 	return 0;
+
+err_cleanup:
+	mca_bmd_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
+	return ret;
 }
 
 static int mca_bmd_remove(struct platform_device *pdev)
 {
+	mca_bmd_cleanup(platform_get_drvdata(pdev));
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

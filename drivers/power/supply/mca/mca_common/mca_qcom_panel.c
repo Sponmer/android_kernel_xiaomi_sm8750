@@ -17,6 +17,7 @@
  *
  */
 #include <linux/module.h>
+#include <linux/cleanup.h>
 #include <linux/platform_device.h>
 #include <linux/device.h>
 #include <linux/delay.h>
@@ -38,6 +39,7 @@
 
 struct mca_panel_dev {
 	struct device *dev;
+	int retry_count;
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 	struct delayed_work panel_notify_register_work;
 	void *notifier_cookie;
@@ -48,20 +50,25 @@ struct mca_panel_dev {
 };
 
 static struct mca_panel_dev *g_panel;
+static DEFINE_MUTEX(panel_lock);
 
 int mca_panel_get_screen_state(void)
 {
+	guard(mutex)(&panel_lock);
+
 	if (!g_panel)
 		return 0;
-	return g_panel->screen_state;
+	return READ_ONCE(g_panel->screen_state);
 }
 EXPORT_SYMBOL(mca_panel_get_screen_state);
 
 int mca_panel_get_hbm_state(void)
 {
+	guard(mutex)(&panel_lock);
+
 	if (!g_panel)
 		return 0;
-	return g_panel->hbm_state;
+	return READ_ONCE(g_panel->hbm_state);
 }
 EXPORT_SYMBOL(mca_panel_get_hbm_state);
 
@@ -84,16 +91,16 @@ mca_panel_event_notifier_callback(enum panel_event_notifier_tag tag,
 	switch (notification->notif_type) {
 	case DRM_PANEL_EVENT_BLANK:
 	case DRM_PANEL_EVENT_UNBLANK:
-		panel_dev->screen_state =
-			notification->notif_type == DRM_PANEL_EVENT_BLANK ? 0 : 1;
+		WRITE_ONCE(panel_dev->screen_state,
+			   notification->notif_type == DRM_PANEL_EVENT_BLANK ? 0 : 1);
 		mca_event_block_notify(MCA_EVENT_TYPE_PANEL,
 				       MCA_EVENT_PANEL_SCREEN_STATE_CHANGE,
 				       &panel_dev->screen_state);
 		break;
 	case DRM_PANEL_EVENT_HBM_ON:
 	case DRM_PANEL_EVENT_HBM_OFF:
-		panel_dev->hbm_state =
-			notification->notif_type == DRM_PANEL_EVENT_HBM_ON ? 1 : 0;
+		WRITE_ONCE(panel_dev->hbm_state,
+			   notification->notif_type == DRM_PANEL_EVENT_HBM_ON ? 1 : 0);
 		mca_event_block_notify(MCA_EVENT_TYPE_PANEL,
 				       MCA_EVENT_PANEL_HBM_STATE_CHANGE,
 				       &panel_dev->hbm_state);
@@ -171,13 +178,12 @@ static void mca_panel_register_panel_notifier_work(struct work_struct *work)
 {
 	struct mca_panel_dev *panel_dev = container_of(
 		work, struct mca_panel_dev, panel_notify_register_work.work);
-	static int retry_count = 3;
 
 	mca_panel_register_panel_notifier(panel_dev);
 
-	if (retry_count-- && !panel_dev->notifier_cookie) {
+	if (panel_dev->retry_count-- && !panel_dev->notifier_cookie) {
 		mca_log_err("retry register panel notifier, retry_count = %d\n",
-			    retry_count);
+			    panel_dev->retry_count);
 		schedule_delayed_work(&panel_dev->panel_notify_register_work,
 				      msecs_to_jiffies(5000));
 	}
@@ -197,11 +203,18 @@ static int mca_panel_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
+	mutex_lock(&panel_lock);
+	if (g_panel) {
+		mutex_unlock(&panel_lock);
+		return -EBUSY;
+	}
+	panel_dev->retry_count = 3;
 	panel_dev->dev = &pdev->dev;
 	panel_dev->screen_state = 0;
 	panel_dev->hbm_state = 0;
 	platform_set_drvdata(pdev, panel_dev);
 	g_panel = panel_dev;
+	mutex_unlock(&panel_lock);
 
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 	INIT_DELAYED_WORK(&panel_dev->panel_notify_register_work,
@@ -223,15 +236,17 @@ static int mca_panel_remove(struct platform_device *pdev)
 {
 	struct mca_panel_dev *panel_dev = platform_get_drvdata(pdev);
 
+	mutex_lock(&panel_lock);
+	if (g_panel == panel_dev)
+		g_panel = NULL;
+	mutex_unlock(&panel_lock);
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 	cancel_delayed_work_sync(&panel_dev->panel_notify_register_work);
-	if (!IS_ERR(panel_dev->notifier_cookie))
+	if (!IS_ERR_OR_NULL(panel_dev->notifier_cookie))
 		panel_event_notifier_unregister(panel_dev->notifier_cookie);
 #endif
 
-	if (g_panel == panel_dev)
-		g_panel = NULL;
-
+	platform_set_drvdata(pdev, NULL);
 	devm_kfree(&pdev->dev, panel_dev);
 	return 0;
 }

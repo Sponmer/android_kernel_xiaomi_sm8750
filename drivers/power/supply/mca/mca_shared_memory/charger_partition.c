@@ -19,6 +19,8 @@
 
 #include <linux/platform_device.h>
 #include <linux/mutex.h>
+#include <linux/cleanup.h>
+#include <linux/srcu.h>
 #include <linux/sched.h>
 #include <linux/build_bug.h>
 #include <linux/kernel.h>
@@ -62,6 +64,8 @@
 #endif
 
 struct ChargerPartition {
+	bool stopping;
+	int retry;
 	struct device *dev;
 	struct scsi_device *sdev;
 	struct delayed_work charger_partition_work;
@@ -75,11 +79,47 @@ struct ChargerPartition {
 
 	charger_partition_info_2 info_2;
 };
-static struct ChargerPartition *charger_partition;
+
+static struct ChargerPartition __rcu *charger_partition;
 static void *rw_buf;
 /* alloc/dealloc hold this lock across one shared-buffer transaction. */
 static DEFINE_MUTEX(charger_partition_io_lock);
 static struct task_struct *charger_partition_io_owner;
+
+static struct ChargerPartition *charger_partition_transaction_info;
+static int charger_partition_transaction_idx;
+static DEFINE_MUTEX(partition_lifecycle_lock);
+DEFINE_STATIC_SRCU(partition_srcu);
+
+struct partition_access {
+	struct ChargerPartition *info;
+	int idx;
+	bool retained;
+};
+
+static struct partition_access partition_access_begin(void)
+{
+	struct partition_access access = {
+		.idx = srcu_read_lock(&partition_srcu),
+	};
+
+	if (READ_ONCE(charger_partition_io_owner) == current)
+		access.info = READ_ONCE(charger_partition_transaction_info);
+	else
+		access.info = srcu_dereference(charger_partition, &partition_srcu);
+	return access;
+}
+
+static void partition_access_end(struct partition_access *access)
+{
+	if (!access->retained)
+		srcu_read_unlock(&partition_srcu, access->idx);
+}
+
+/* A successful alloc keeps its reader until the same owner's dealloc. */
+DEFINE_CLASS(partition_access, struct partition_access,
+	     partition_access_end(&_T),
+	     partition_access_begin(), void);
 
 struct partinfo {
 	sector_t part_start;
@@ -187,9 +227,14 @@ static int charger_scsi_write_partition(struct scsi_device *sdev, void *buf,
 int charger_partition_alloc(u8 charger_partition_host_type,
 			    u8 charger_partition_info_type, uint32_t size)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	int ret = 0;
 
-	if (!charger_partition || !charger_partition->is_charger_partition_rdy) {
+	if (!charger_partition)
+		return -1;
+
+	if (!charger_partition->is_charger_partition_rdy) {
 		mca_log_err("charger partition not rdy, can't do rw!");
 		return -1;
 	}
@@ -236,7 +281,10 @@ int charger_partition_alloc(u8 charger_partition_host_type,
 		goto fail;
 	}
 
-	charger_partition_io_owner = current;
+	charger_partition_transaction_info = charger_partition;
+	charger_partition_transaction_idx = access.idx;
+	access.retained = true;
+	WRITE_ONCE(charger_partition_io_owner, current);
 	return ret;
 fail:
 	kfree(rw_buf);
@@ -249,12 +297,17 @@ EXPORT_SYMBOL(charger_partition_alloc);
 int charger_partition_dealloc(u8 charger_partition_host_type,
 			      u8 charger_partition_info_type, uint32_t size)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	int ret = 0;
+
+	if (!charger_partition)
+		return -EINVAL;
 
 	if (charger_partition_io_owner != current)
 		return -EINVAL;
 
-	if (!charger_partition || !charger_partition->is_charger_partition_rdy) {
+	if (!charger_partition->is_charger_partition_rdy) {
 		mca_log_err("charger partition not rdy, can't do rw!");
 		ret = -1;
 		goto out;
@@ -300,7 +353,9 @@ int charger_partition_dealloc(u8 charger_partition_host_type,
 out:
 	kfree(rw_buf);
 	rw_buf = NULL;
-	charger_partition_io_owner = NULL;
+	WRITE_ONCE(charger_partition_io_owner, NULL);
+	WRITE_ONCE(charger_partition_transaction_info, NULL);
+	srcu_read_unlock(&partition_srcu, charger_partition_transaction_idx);
 	mutex_unlock(&charger_partition_io_lock);
 	return ret;
 }
@@ -309,7 +364,14 @@ EXPORT_SYMBOL(charger_partition_dealloc);
 void *charger_partition_read(u8 charger_partition_host_type,
 			     u8 charger_partition_info_type, uint32_t size)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	int ret = 0;
+
+	if (!charger_partition)
+		return NULL;
+	if (READ_ONCE(charger_partition_io_owner) != current)
+		return NULL;
 
 	if (!charger_partition->is_charger_partition_rdy) {
 		mca_log_err("charger partition not rdy, can't do read!");
@@ -349,7 +411,14 @@ int charger_partition_write(u8 charger_partition_host_type,
 			    u8 charger_partition_info_type, void *buf,
 			    uint32_t size)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	int ret = 0;
+
+	if (!charger_partition)
+		return -1;
+	if (READ_ONCE(charger_partition_io_owner) != current)
+		return -1;
 
 	if (!charger_partition->is_charger_partition_rdy) {
 		mca_log_err("charger partition not rdy, can't do read!");
@@ -398,6 +467,9 @@ EXPORT_SYMBOL(charger_partition_write);
 
 int charger_partition_get_eu_model(bool *is_eu_model)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
+
 	if (!charger_partition) {
 		mca_log_err("charger_partition init error\n");
 		return -1;
@@ -417,13 +489,18 @@ static_assert(offsetof(struct charger_partition_batt_info_1, batt_emerg_sn) == 3
 static int charger_partition_batt_access(size_t offset, void *buf, size_t len,
 					 bool write)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	struct charger_partition_batt_info_1 record;
 	const void *raw;
 	int ret, release_ret;
 
+	if (!charger_partition)
+		return -EAGAIN;
+
 	if (!buf || offset > sizeof(record) || len > sizeof(record) - offset)
 		return -EINVAL;
-	if (!charger_partition || !charger_partition->is_charger_partition_rdy)
+	if (!charger_partition->is_charger_partition_rdy)
 		return -EAGAIN;
 
 	ret = charger_partition_alloc(CHARGER_PARTITION_HOST_KERNEL,
@@ -838,8 +915,13 @@ static ssize_t charger_partition_sysfs_store(struct device *dev,
 					     struct device_attribute *attr,
 					     const char *buf, size_t count)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	struct mca_sysfs_attr_info *attr_info;
 	int val = 0, ret = 0;
+
+	if (!charger_partition)
+		return -1;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 					  charger_partition_sysfs_field_tbl,
@@ -957,22 +1039,37 @@ static void charger_partition_sysfs_remove_group(struct device *dev)
 
 static bool look_up_scsi_device(int lun)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	struct Scsi_Host *shost;
+	struct scsi_device *sdev, *old;
+
+	if (!charger_partition)
+		return false;
 
 	shost = scsi_host_lookup(0);
 	if (!shost)
 		return false;
-
-	charger_partition->sdev = scsi_device_lookup(shost, 0, 0, lun);
-	if (!charger_partition->sdev)
-		return false;
-
+	sdev = scsi_device_lookup(shost, 0, 0, lun);
 	scsi_host_put(shost);
+	if (!sdev)
+		return false;
+	mutex_lock(&charger_partition_io_lock);
+	old = charger_partition->sdev;
+	charger_partition->sdev = sdev;
+	mutex_unlock(&charger_partition_io_lock);
+	if (old)
+		scsi_device_put(old);
 	return true;
 }
 
 static bool check_device_is_correct(void)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
+
+	if (!charger_partition)
+		return false;
 	if (strncmp(charger_partition->sdev->host->hostt->proc_name, UFSHCD,
 		    strlen(UFSHCD))) {
 		/*check if the device is ufs. If not, just return directly.*/
@@ -986,10 +1083,18 @@ static bool check_device_is_correct(void)
 
 static bool get_charger_partition_info(void)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	struct scsi_disk *sdkp = NULL;
-	struct scsi_device *sdev = charger_partition->sdev;
-	int part_number = charger_partition->part_info_part_number;
+	struct scsi_device *sdev;
+	int part_number;
 	struct block_device *part;
+
+	if (!charger_partition)
+		return false;
+
+	sdev = charger_partition->sdev;
+	part_number = charger_partition->part_info_part_number;
 
 	if (!sdev->sdev_gendev.driver_data) {
 		mca_log_err("scsi disk is null\n");
@@ -1037,8 +1142,13 @@ static bool get_charger_partition_info(void)
 
 int check_charger_partition_header(void)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	int ret = 0;
 	charger_partition_header *header = NULL;
+
+	if (!charger_partition)
+		return -1;
 
 	header = kzalloc(CHARGER_PARTITION_RWSIZE, GFP_KERNEL);
 	if (!header) {
@@ -1082,8 +1192,13 @@ int check_charger_partition_header(void)
 
 static int charger_partition_get_info_2(void)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	int ret = 0;
 	charger_partition_info_2 *info_2 = NULL;
+
+	if (!charger_partition)
+		return -1;
 
 	ret = charger_partition_alloc(CHARGER_PARTITION_HOST_KERNEL,
 				      CHARGER_PARTITION_INFO_2,
@@ -1135,7 +1250,12 @@ static int charger_partition_get_info_2(void)
 
 static int charger_partition_set_info_2(void)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
 	int ret = 0;
+
+	if (!charger_partition)
+		return -1;
 
 	ret = charger_partition_alloc(CHARGER_PARTITION_HOST_KERNEL,
 				      CHARGER_PARTITION_INFO_2,
@@ -1173,6 +1293,11 @@ static int charger_partition_set_info_2(void)
 
 int charger_partition_read_ocd_count(u32 *ocd0, u32 *ocd1)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
+
+	if (!charger_partition)
+		return -1;
 	charger_partition_get_info_2();
 	*ocd0 = charger_partition->info_2.ocd_count[0];
 	*ocd1 = charger_partition->info_2.ocd_count[1];
@@ -1182,6 +1307,11 @@ EXPORT_SYMBOL(charger_partition_read_ocd_count);
 
 int charger_partition_write_ocd_count(u32 ocd0, u32 ocd1)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
+
+	if (!charger_partition)
+		return -1;
 	charger_partition_get_info_2();
 	charger_partition->info_2.ocd_count[0] = ocd0;
 	charger_partition->info_2.ocd_count[1] = ocd1;
@@ -1192,6 +1322,11 @@ EXPORT_SYMBOL(charger_partition_write_ocd_count);
 
 int charger_partition_read_cuv_count(u32 *cuv0, u32 *cuv1)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
+
+	if (!charger_partition)
+		return -1;
 	charger_partition_get_info_2();
 	*cuv0 = charger_partition->info_2.cuv_count[0];
 	*cuv1 = charger_partition->info_2.cuv_count[1];
@@ -1201,6 +1336,11 @@ EXPORT_SYMBOL(charger_partition_read_cuv_count);
 
 int charger_partition_write_cuv_count(u32 cuv0, u32 cuv1)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
+
+	if (!charger_partition)
+		return -1;
 	charger_partition_get_info_2();
 	charger_partition->info_2.cuv_count[0] = cuv0;
 	charger_partition->info_2.cuv_count[1] = cuv1;
@@ -1211,6 +1351,11 @@ EXPORT_SYMBOL(charger_partition_write_cuv_count);
 
 int charger_partition_read_hscd_count(u32 *hscd)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
+
+	if (!charger_partition)
+		return -1;
 	charger_partition_get_info_2();
 	*hscd = charger_partition->info_2.hscd_count;
 	return 0;
@@ -1219,6 +1364,11 @@ EXPORT_SYMBOL(charger_partition_read_hscd_count);
 
 int charger_partition_write_hcsd_count(u32 hscd)
 {
+	CLASS(partition_access, access)();
+	struct ChargerPartition *charger_partition = access.info;
+
+	if (!charger_partition)
+		return -1;
 	charger_partition_get_info_2();
 	charger_partition->info_2.hscd_count = hscd;
 	charger_partition_set_info_2();
@@ -1334,10 +1484,13 @@ static void charger_partition_prepare(void)
 
 static void charger_partition_work(struct work_struct *work)
 {
+	struct ChargerPartition *charger_partition =
+		container_of(work, struct ChargerPartition, charger_partition_work.work);
 	const struct mca_hwid *hwid = mca_get_hwid_info();
 	int lun = 0;
-	static int retry;
 
+	if (READ_ONCE(charger_partition->stopping))
+		return;
 	mca_log_err("get hw_country_ver: %u\n", get_hw_country_version());
 	charger_partition->part_info_part_number =
 		(hwid && hwid->platform_version == CHARGER_PART_PLATFORM_V9) ?
@@ -1377,15 +1530,16 @@ static void charger_partition_work(struct work_struct *work)
 		}
 	}
 
-	if (!charger_partition->is_charger_partition_rdy &&
-	    retry++ < CHARGER_PARTITION_RETRY_TIMES) {
+	if (!READ_ONCE(charger_partition->stopping) &&
+	    !charger_partition->is_charger_partition_rdy &&
+	    charger_partition->retry++ < CHARGER_PARTITION_RETRY_TIMES) {
 		mca_log_err("charger partition not ready, retry: %d/%d\n",
-			    retry, CHARGER_PARTITION_RETRY_TIMES);
+			    charger_partition->retry, CHARGER_PARTITION_RETRY_TIMES);
 		schedule_delayed_work(
 			&charger_partition->charger_partition_work,
 			msecs_to_jiffies(CHARGER_WORK_DELAY_MS));
 	}
-	if (retry == CHARGER_PARTITION_RETRY_TIMES) {
+	if (charger_partition->retry == CHARGER_PARTITION_RETRY_TIMES) {
 		if (look_up_scsi_device(0)) {
 			if (check_device_is_correct()) {
 				if (get_charger_partition_info()) {
@@ -1419,30 +1573,42 @@ static void charger_partition_work(struct work_struct *work)
 
 static int charger_partition_probe(struct platform_device *pdev)
 {
-	charger_partition = devm_kzalloc(
-		&pdev->dev, sizeof(struct ChargerPartition), GFP_KERNEL);
-	if (!charger_partition) {
-		mca_log_err("out of memory\n");
+	struct ChargerPartition *info;
+	int ret;
+
+	guard(mutex)(&partition_lifecycle_lock);
+	if (rcu_access_pointer(charger_partition))
+		return -EBUSY;
+	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
+	if (!info)
 		return -ENOMEM;
+	info->dev = &pdev->dev;
+	info->not_notify_module = true;
+	INIT_DELAYED_WORK(&info->charger_partition_work, charger_partition_work);
+	platform_set_drvdata(pdev, info);
+	ret = charger_partition_sysfs_create_group(info->dev);
+	if (ret) {
+		platform_set_drvdata(pdev, NULL);
+		return ret;
 	}
-	charger_partition->dev = &pdev->dev;
-	platform_set_drvdata(pdev, charger_partition);
-
-	charger_partition_sysfs_create_group(charger_partition->dev);
-
-	charger_partition->not_notify_module = true;
-	INIT_DELAYED_WORK(&charger_partition->charger_partition_work,
-			  charger_partition_work);
-	schedule_delayed_work(&charger_partition->charger_partition_work, 0);
-	mca_log_err("probe ok\n");
+	rcu_assign_pointer(charger_partition, info);
+	schedule_delayed_work(&info->charger_partition_work, 0);
 	return 0;
 }
 
 static int charger_partition_remove(struct platform_device *pdev)
 {
-	cancel_delayed_work(&charger_partition->charger_partition_work);
-	charger_partition_sysfs_remove_group(&pdev->dev);
-	kfree(charger_partition);
+	struct ChargerPartition *info = platform_get_drvdata(pdev);
+
+	guard(mutex)(&partition_lifecycle_lock);
+	charger_partition_sysfs_remove_group(info->dev);
+	WRITE_ONCE(info->stopping, true);
+	rcu_assign_pointer(charger_partition, NULL);
+	cancel_delayed_work_sync(&info->charger_partition_work);
+	synchronize_srcu(&partition_srcu);
+	if (info->sdev)
+		scsi_device_put(info->sdev);
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

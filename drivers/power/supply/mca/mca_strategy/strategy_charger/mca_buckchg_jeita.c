@@ -28,6 +28,8 @@
 #include <linux/notifier.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
+#include <linux/spinlock.h>
+#include "../../mca_common/mca_voter_lifecycle.h"
 #include <mca/common/mca_parse_dts.h>
 #include <mca/common/mca_voter.h>
 #include <mca/common/mca_event.h>
@@ -52,19 +54,24 @@
 
 #define JEITA_COLD_ZONE_INDEX 1
 
+static DEFINE_MUTEX(jeita_owner_lock);
+static struct mca_buckchg_jeita_dev *jeita_owner;
+
+static void jeita_queue(struct mca_buckchg_jeita_dev *info, unsigned long delay)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	if (!info->stopping)
+		schedule_delayed_work(&info->monitor_work, delay);
+	spin_unlock_irqrestore(&info->work_lock, flags);
+}
+
 static int mca_buckchg_jeita_get_curr(struct mca_buckchg_jeita_data *jeita_data,
-				      int *vbat_index)
+				      int vbat, int *vbat_index)
 {
 	int i;
-	int ret;
-	int vbat = 0;
 	int min_cur = jeita_data->max_current;
-
-	ret = strategy_class_fg_ops_get_voltage(&vbat);
-	if (ret) {
-		mca_log_err("get vbat failed\n");
-		return min_cur;
-	}
 
 	if (!jeita_data->volt_para.size)
 		return min_cur;
@@ -78,8 +85,24 @@ static int mca_buckchg_jeita_get_curr(struct mca_buckchg_jeita_data *jeita_data,
 		}
 	}
 
-	/* can not find para, use min current */
+	/* Above all thresholds: select the conservative terminal range. */
+	*vbat_index = jeita_data->volt_para.size - 1;
 	return min_cur;
+}
+
+/* FFC may lag temperature changes; retain the normal table protection. */
+static bool jeita_use_ffc(const struct mca_buckchg_jeita_para *para,
+			  int temp, int fastcharge_mode)
+{
+	int i;
+
+	if (!fastcharge_mode || !para->jeita_ffc_data)
+		return false;
+	for (i = 0; i < para->fcc_size; i++)
+		if (temp >= para->jeita_ffc_data[i].temp_low &&
+		    temp < para->jeita_ffc_data[i].temp_high)
+			return true;
+	return false;
 }
 
 #define ABNORMAL_BATT_FV_MAX 4150
@@ -94,10 +117,7 @@ static void mca_buckchg_base_jeita_update(struct mca_buckchg_jeita_dev *info)
 	int now_curr = 0, chg_curr = 0, effective_curr;
 	int hys_affect = 0;
 	int data_change = 0;
-	static int last_fastcharge_mode;
-	static int last_chg_curr;
-	static bool runswocp;
-	static int base_over_curr_count;
+	bool table_changed;
 	int vbat_index = -1;
 	int vbat = 0;
 
@@ -116,8 +136,17 @@ static void mca_buckchg_base_jeita_update(struct mca_buckchg_jeita_dev *info)
 
 	temp /= 10;
 	fastcharge_mode = strategy_class_fg_get_fastcharge();
+	if (fastcharge_mode < 0)
+		return;
+	fastcharge_mode = jeita_use_ffc(&info->base_jeita_para, temp, fastcharge_mode);
+	table_changed = fastcharge_mode != info->base_proc_data.last_fastcharge_mode ||
+		info->base_proc_data.cur_jeita_index < 0 ||
+		info->base_proc_data.cur_jeita_index >=
+		(fastcharge_mode ? info->base_jeita_para.fcc_size : info->base_jeita_para.size);
 	mca_log_err("fastcharge_mode is %d\n", fastcharge_mode);
-	platform_fg_ops_get_volt(FG_IC_MASTER, &vbat);
+	ret = platform_fg_ops_get_volt(FG_IC_MASTER, &vbat);
+	if (ret)
+		return;
 	mca_log_info("vbat is %d\n", vbat);
 
 	if (!fastcharge_mode) {
@@ -146,13 +175,13 @@ static void mca_buckchg_base_jeita_update(struct mca_buckchg_jeita_dev *info)
 	}
 
 	/* select cur jeita_data (temperature hysteresis) */
-	if (info->base_proc_data.cur_jeita_index == -1) {
+	if (table_changed) {
 		jeita_data = cur_jeita_data;
-		last_chg_curr =
-			mca_buckchg_jeita_get_curr(cur_jeita_data, &vbat_index);
+		info->base_proc_data.last_chg_curr =
+			mca_buckchg_jeita_get_curr(cur_jeita_data, vbat, &vbat_index);
 	} else {
 		if (info->base_proc_data.cur_jeita_index == i ||
-		    fastcharge_mode != last_fastcharge_mode)
+		    fastcharge_mode != info->base_proc_data.last_fastcharge_mode)
 			jeita_data = cur_jeita_data;
 		else {
 			if (!fastcharge_mode ||
@@ -188,37 +217,39 @@ static void mca_buckchg_base_jeita_update(struct mca_buckchg_jeita_dev *info)
 			}
 		}
 	}
-	last_fastcharge_mode = fastcharge_mode;
+	info->base_proc_data.last_fastcharge_mode = fastcharge_mode;
 
 	info->base_proc_data.max_chg_curr =
-		mca_buckchg_jeita_get_curr(jeita_data, &vbat_index);
-	if (info->base_proc_data.cur_jeita_index != i && !hys_affect) {
+		mca_buckchg_jeita_get_curr(jeita_data, vbat, &vbat_index);
+	if (table_changed || (info->base_proc_data.cur_jeita_index != i && !hys_affect)) {
 		data_change = 1;
 		mca_log_info(
 			"jeita_index: cur_jeita_index:%d, i:%d, hys_affect:%d\n",
 			info->base_proc_data.cur_jeita_index, i, hys_affect);
-		last_chg_curr = info->base_proc_data.max_chg_curr;
-	} else if (info->base_proc_data.max_chg_curr > last_chg_curr) {
+		info->base_proc_data.last_chg_curr = info->base_proc_data.max_chg_curr;
+	} else if (info->base_proc_data.max_chg_curr > info->base_proc_data.last_chg_curr) {
 		if (vbat_index != -1 &&
 		    vbat < jeita_data->volt_para.volt_data[vbat_index].voltage -
 				   info->base_vbat_low_hyst) {
 			data_change = 1;
 			mca_log_info(
 				"vbat_thre[l->s]: max_chg_curr:%d, last_chg_curr:%d, vbat_index:%d, vbat:%d\n",
-				info->base_proc_data.max_chg_curr, last_chg_curr,
+				info->base_proc_data.max_chg_curr,
+				info->base_proc_data.last_chg_curr,
 				vbat_index, vbat);
-			last_chg_curr = info->base_proc_data.max_chg_curr;
+			info->base_proc_data.last_chg_curr = info->base_proc_data.max_chg_curr;
 		}
-	} else if (info->base_proc_data.max_chg_curr < last_chg_curr) {
-		if (vbat_index != -1 &&
-		    vbat > jeita_data->volt_para.volt_data[vbat_index - 1]
-				   .voltage) {
+	} else if (info->base_proc_data.max_chg_curr < info->base_proc_data.last_chg_curr) {
+		if (vbat_index >= 0 &&
+		    (vbat_index == 0 ||
+		     vbat > jeita_data->volt_para.volt_data[vbat_index - 1].voltage)) {
 			data_change = 1;
 			mca_log_info(
 				"vbat_thre[s->l]: max_chg_curr:%d, last_chg_curr:%d, vbat_index:%d\n",
-				info->base_proc_data.max_chg_curr, last_chg_curr,
+				info->base_proc_data.max_chg_curr,
+				info->base_proc_data.last_chg_curr,
 				vbat_index);
-			last_chg_curr = info->base_proc_data.max_chg_curr;
+			info->base_proc_data.last_chg_curr = info->base_proc_data.max_chg_curr;
 		}
 	}
 
@@ -232,20 +263,20 @@ static void mca_buckchg_base_jeita_update(struct mca_buckchg_jeita_dev *info)
 		info->base_proc_data.cur_jeita_index = i;
 
 	if (effective_curr != 0 && now_curr / 1000 < -chg_curr)
-		base_over_curr_count++;
+		info->base_proc_data.over_curr_count++;
 	else
-		base_over_curr_count = 0;
+		info->base_proc_data.over_curr_count = 0;
 
-	if (base_over_curr_count >= MCA_BASE_OVER_CURR_COUNT_MAX &&
+	if (info->base_proc_data.over_curr_count >= MCA_BASE_OVER_CURR_COUNT_MAX &&
 	    effective_curr != 0) {
 		effective_curr -= 100;
-		base_over_curr_count = 0;
+		info->base_proc_data.over_curr_count = 0;
 		mca_vote(info->fcc_voter, "swocp", true, effective_curr);
-		runswocp = true;
+		info->base_proc_data.runswocp = true;
 		mca_log_err("reduce fcc %d by swocp\n", effective_curr);
 	}
-	if (now_curr / 1000 > -chg_curr + 500 && runswocp) {
-		runswocp = false;
+	if (now_curr / 1000 > -chg_curr + 500 && info->base_proc_data.runswocp) {
+		info->base_proc_data.runswocp = false;
 		mca_vote(info->fcc_voter, "swocp", false, 0);
 		mca_log_err("disable swocp\n");
 	}
@@ -260,8 +291,7 @@ static void mca_buckchg_flip_jeita_update(struct mca_buckchg_jeita_dev *info)
 	int chg_curr = 0;
 	int hys_affect = 0;
 	int data_change = 0;
-	static int last_fastcharge_mode;
-	static int last_chg_curr;
+	bool table_changed;
 	int vbat_index = -1;
 	int vbat = 0;
 
@@ -278,8 +308,17 @@ static void mca_buckchg_flip_jeita_update(struct mca_buckchg_jeita_dev *info)
 
 	temp /= 10;
 	fastcharge_mode = strategy_class_fg_get_fastcharge();
+	if (fastcharge_mode < 0)
+		return;
+	fastcharge_mode = jeita_use_ffc(&info->flip_jeita_para, temp, fastcharge_mode);
+	table_changed = fastcharge_mode != info->flip_proc_data.last_fastcharge_mode ||
+		info->flip_proc_data.cur_jeita_index < 0 ||
+		info->flip_proc_data.cur_jeita_index >=
+		(fastcharge_mode ? info->flip_jeita_para.fcc_size : info->flip_jeita_para.size);
 	mca_log_err("fastcharge_mode is %d\n", fastcharge_mode);
-	platform_fg_ops_get_volt(FG_IC_SLAVE, &vbat);
+	ret = platform_fg_ops_get_volt(FG_IC_SLAVE, &vbat);
+	if (ret)
+		return;
 	mca_log_info("vbat is %d\n", vbat);
 
 	if (!fastcharge_mode) {
@@ -308,13 +347,13 @@ static void mca_buckchg_flip_jeita_update(struct mca_buckchg_jeita_dev *info)
 	}
 
 	/* select cur jeita_data (temperature hysteresis) */
-	if (info->flip_proc_data.cur_jeita_index == -1) {
+	if (table_changed) {
 		jeita_data = cur_jeita_data;
-		last_chg_curr =
-			mca_buckchg_jeita_get_curr(cur_jeita_data, &vbat_index);
+		info->flip_proc_data.last_chg_curr =
+			mca_buckchg_jeita_get_curr(cur_jeita_data, vbat, &vbat_index);
 	} else {
 		if (info->flip_proc_data.cur_jeita_index == i ||
-		    fastcharge_mode != last_fastcharge_mode)
+		    fastcharge_mode != info->flip_proc_data.last_fastcharge_mode)
 			jeita_data = cur_jeita_data;
 		else {
 			if (!fastcharge_mode ||
@@ -350,37 +389,39 @@ static void mca_buckchg_flip_jeita_update(struct mca_buckchg_jeita_dev *info)
 			}
 		}
 	}
-	last_fastcharge_mode = fastcharge_mode;
+	info->flip_proc_data.last_fastcharge_mode = fastcharge_mode;
 
 	info->flip_proc_data.max_chg_curr =
-		mca_buckchg_jeita_get_curr(jeita_data, &vbat_index);
-	if (info->flip_proc_data.cur_jeita_index != i && !hys_affect) {
+		mca_buckchg_jeita_get_curr(jeita_data, vbat, &vbat_index);
+	if (table_changed || (info->flip_proc_data.cur_jeita_index != i && !hys_affect)) {
 		data_change = 1;
 		mca_log_info(
 			"jeita_index: cur_jeita_index:%d, i:%d, hys_affect:%d\n",
 			info->flip_proc_data.cur_jeita_index, i, hys_affect);
-		last_chg_curr = info->flip_proc_data.max_chg_curr;
-	} else if (info->flip_proc_data.max_chg_curr > last_chg_curr) {
+		info->flip_proc_data.last_chg_curr = info->flip_proc_data.max_chg_curr;
+	} else if (info->flip_proc_data.max_chg_curr > info->flip_proc_data.last_chg_curr) {
 		if (vbat_index != -1 &&
 		    vbat < jeita_data->volt_para.volt_data[vbat_index].voltage -
 				   info->flip_vbat_low_hyst) {
 			data_change = 1;
 			mca_log_info(
 				"vbat_thre[l->s]: max_chg_curr:%d, last_chg_curr:%d, vbat_index:%d, vbat:%d\n",
-				info->flip_proc_data.max_chg_curr, last_chg_curr,
+				info->flip_proc_data.max_chg_curr,
+				info->flip_proc_data.last_chg_curr,
 				vbat_index, vbat);
-			last_chg_curr = info->flip_proc_data.max_chg_curr;
+			info->flip_proc_data.last_chg_curr = info->flip_proc_data.max_chg_curr;
 		}
-	} else if (info->flip_proc_data.max_chg_curr < last_chg_curr) {
-		if (vbat_index != -1 &&
-		    vbat > jeita_data->volt_para.volt_data[vbat_index - 1]
-				   .voltage) {
+	} else if (info->flip_proc_data.max_chg_curr < info->flip_proc_data.last_chg_curr) {
+		if (vbat_index >= 0 &&
+		    (vbat_index == 0 ||
+		     vbat > jeita_data->volt_para.volt_data[vbat_index - 1].voltage)) {
 			data_change = 1;
 			mca_log_info(
 				"vbat_thre[s->l]: max_chg_curr:%d, last_chg_curr:%d, vbat_index:%d\n",
-				info->flip_proc_data.max_chg_curr, last_chg_curr,
+				info->flip_proc_data.max_chg_curr,
+				info->flip_proc_data.last_chg_curr,
 				vbat_index);
-			last_chg_curr = info->flip_proc_data.max_chg_curr;
+			info->flip_proc_data.last_chg_curr = info->flip_proc_data.max_chg_curr;
 		}
 	}
 
@@ -403,9 +444,8 @@ static void mca_buckchg_jeita_update_baa_locked(struct mca_buckchg_jeita_dev *in
 	int vterm = 0, chg_curr = 0;
 	int hys_affect = 0;
 	int data_change = 0;
+	bool table_changed;
 	int vbat = 0;
-	static int last_fastcharge_mode;
-	static int last_chg_curr;
 	int vbat_index = -1;
 
 	if (!info->jeita_para.jeita_data || !info->voter_ok) {
@@ -421,6 +461,13 @@ static void mca_buckchg_jeita_update_baa_locked(struct mca_buckchg_jeita_dev *in
 
 	temp /= 10;
 	fastcharge_mode = strategy_class_fg_get_fastcharge();
+	if (fastcharge_mode < 0)
+		return;
+	fastcharge_mode = jeita_use_ffc(&info->jeita_para, temp, fastcharge_mode);
+	table_changed = fastcharge_mode != info->proc_data.last_fastcharge_mode ||
+		info->proc_data.cur_jeita_index < 0 ||
+		info->proc_data.cur_jeita_index >=
+		(fastcharge_mode ? info->jeita_para.fcc_size : info->jeita_para.size);
 
 	ret = strategy_class_fg_ops_get_voltage(&vbat);
 	if (ret) {
@@ -453,13 +500,13 @@ static void mca_buckchg_jeita_update_baa_locked(struct mca_buckchg_jeita_dev *in
 	}
 
 	/* select cur jeita_data */
-	if (info->proc_data.cur_jeita_index == -1 || info->baacfg_update) {
+	if (table_changed || info->baacfg_update) {
 		jeita_data = cur_jeita_data;
-		last_chg_curr =
-			mca_buckchg_jeita_get_curr(cur_jeita_data, &vbat_index);
+		info->proc_data.last_chg_curr =
+			mca_buckchg_jeita_get_curr(cur_jeita_data, vbat, &vbat_index);
 	} else {
 		if (info->proc_data.cur_jeita_index == i ||
-		    fastcharge_mode != last_fastcharge_mode)
+		    fastcharge_mode != info->proc_data.last_fastcharge_mode)
 			jeita_data = cur_jeita_data;
 		else {
 			if (!fastcharge_mode || info->jeita_para.fcc_size == 0)
@@ -497,20 +544,20 @@ static void mca_buckchg_jeita_update_baa_locked(struct mca_buckchg_jeita_dev *in
 
 	/* select whether vote */
 	info->proc_data.max_chg_curr =
-		mca_buckchg_jeita_get_curr(jeita_data, &vbat_index);
+		mca_buckchg_jeita_get_curr(jeita_data, vbat, &vbat_index);
 	if (info->baacfg_update) {
 		data_change = 1;
 		info->baacfg_update = false;
 		mca_log_info("BAA config data update\n");
-	} else if (info->proc_data.cur_jeita_index != i &&
-		   !hys_affect) { //jeita_index change
+	} else if (table_changed || (info->proc_data.cur_jeita_index != i &&
+		   !hys_affect)) { //jeita_index change
 		data_change = 1;
 		mca_log_info(
 			"jeita_index: cur_jeita_index:%d, i:%d, hys_affect:%d\n",
 			info->proc_data.cur_jeita_index, i, hys_affect);
-		last_chg_curr = info->proc_data.max_chg_curr;
+		info->proc_data.last_chg_curr = info->proc_data.max_chg_curr;
 	} else { //jeita_index not change, check vbat_thre
-		if (info->proc_data.max_chg_curr > last_chg_curr) {
+		if (info->proc_data.max_chg_curr > info->proc_data.last_chg_curr) {
 			bool in_cold_zone = (i == 1 || i == 2 ||
 					     (i == 3 && hys_affect));
 			int low_hyst = in_cold_zone ? info->vbat_low_cold_hyst :
@@ -524,20 +571,19 @@ static void mca_buckchg_jeita_update_baa_locked(struct mca_buckchg_jeita_dev *in
 				mca_log_info(
 					"vbat_thre[l->s]: max_chg_curr:%d, last_chg_curr:%d, vbat_index:%d\n",
 					info->proc_data.max_chg_curr,
-					last_chg_curr, vbat_index);
-				last_chg_curr = info->proc_data.max_chg_curr;
+					info->proc_data.last_chg_curr, vbat_index);
+				info->proc_data.last_chg_curr = info->proc_data.max_chg_curr;
 			}
-		} else if (info->proc_data.max_chg_curr < last_chg_curr) {
-			if (vbat_index != -1 &&
-			    vbat > jeita_data->volt_para
-					    .volt_data[vbat_index - 1]
-					    .voltage) {
+		} else if (info->proc_data.max_chg_curr < info->proc_data.last_chg_curr) {
+			if (vbat_index >= 0 &&
+			    (vbat_index == 0 ||
+			     vbat > jeita_data->volt_para.volt_data[vbat_index - 1].voltage)) {
 				data_change = 1;
 				mca_log_info(
 					"vbat_thre[s->l]: max_chg_curr:%d, last_chg_curr:%d, vbat_index:%d\n",
 					info->proc_data.max_chg_curr,
-					last_chg_curr, vbat_index);
-				last_chg_curr = info->proc_data.max_chg_curr;
+					info->proc_data.last_chg_curr, vbat_index);
+				info->proc_data.last_chg_curr = info->proc_data.max_chg_curr;
 			}
 		}
 	}
@@ -559,7 +605,7 @@ static void mca_buckchg_jeita_update_baa_locked(struct mca_buckchg_jeita_dev *in
 			mca_vote(info->en_voter, "jeita-hot", true, 1);
 	}
 
-	if (info->dtpt_status)
+	if (READ_ONCE(info->dtpt_status))
 		chg_curr = info->proc_data.max_chg_curr *
 			   MCA_DTPT_MOLECULE_SCALE / MCA_DTPT_DENOM_SCALE;
 	else
@@ -567,12 +613,12 @@ static void mca_buckchg_jeita_update_baa_locked(struct mca_buckchg_jeita_dev *in
 
 	mca_log_info(
 		"cur index %d/%d last_chg_curr %d chg_curr %d/%d fastcharge %d jeita_vterm %d jeita_iterm %d vterm %d delta_fv %d hys_affect %d\n",
-		i, info->proc_data.cur_jeita_index, last_chg_curr,
+		i, info->proc_data.cur_jeita_index, info->proc_data.last_chg_curr,
 		info->proc_data.max_chg_curr, chg_curr, fastcharge_mode,
 		jeita_data->vterm, jeita_data->iterm, vterm,
 		info->smartchg_data.delta_fv, hys_affect);
 
-	last_fastcharge_mode = fastcharge_mode;
+	info->proc_data.last_fastcharge_mode = fastcharge_mode;
 	if (chg_curr)
 		mca_vote(info->en_voter, "jeita", true, 1);
 	else
@@ -596,7 +642,7 @@ static void mca_buckchg_jeita_update_baa_locked(struct mca_buckchg_jeita_dev *in
 			(info->proc_data.cur_jeita_index == JEITA_COLD_ZONE_INDEX);
 		mca_log_info(
 			"cur index %d/%d last_chg_curr %d cold_zone %d\n", i,
-			info->proc_data.cur_jeita_index, last_chg_curr,
+			info->proc_data.cur_jeita_index, info->proc_data.last_chg_curr,
 			info->cold_zone);
 	}
 }
@@ -605,8 +651,6 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 {
 	bool locked;
 
-	if (!info)
-		mca_buckchg_jeita_update_baa_locked(info);
 	if (!info)
 		return;
 	locked = mca_baa_guard_lock(&info->baa_guard);
@@ -633,7 +677,7 @@ static void mca_buckchg_jeita_init_voter(struct mca_buckchg_jeita_dev *info)
 		"flip_charge_curr", MCA_VOTE_MIN,
 		mca_buckchg_jeita_flip_charge_limit,
 		MCA_BUCKCHG_JEITA_FLIP_CURRENT_DEFAULT_VALUE, info);
-	if (IS_ERR(info->flip_fcc_voter))
+	if (IS_ERR_OR_NULL(info->flip_fcc_voter))
 		return;
 
 	info->en_voter = mca_find_votable("chg_enable");
@@ -649,6 +693,8 @@ static void mca_buckchg_jeita_init_voter(struct mca_buckchg_jeita_dev *info)
 	if (!info->iterm_voter)
 		return;
 
+	info->base_proc_data.runswocp =
+		mca_is_client_vote_enabled(info->fcc_voter, "swocp");
 	info->voter_ok = 1;
 }
 
@@ -667,7 +713,7 @@ static void mca_buckchg_jeita_monitor_work_baa_locked(struct work_struct *work)
 		goto out;
 	}
 
-	if (!info->online) {
+	if (!READ_ONCE(info->online)) {
 		mca_log_info("adapter is plugout\n");
 		return;
 	}
@@ -677,7 +723,7 @@ static void mca_buckchg_jeita_monitor_work_baa_locked(struct work_struct *work)
 		mca_buckchg_flip_jeita_update(info);
 	}
 out:
-	schedule_delayed_work(&info->monitor_work, msecs_to_jiffies(interval));
+	jeita_queue(info, msecs_to_jiffies(interval));
 }
 
 static void mca_buckchg_jeita_monitor_work(struct work_struct *work)
@@ -687,8 +733,6 @@ static void mca_buckchg_jeita_monitor_work(struct work_struct *work)
 	bool locked;
 
 	if (!info)
-		mca_buckchg_jeita_monitor_work_baa_locked(work);
-	if (!info)
 		return;
 	locked = mca_baa_guard_lock(&info->baa_guard);
 	mca_buckchg_jeita_monitor_work_baa_locked(work);
@@ -696,7 +740,7 @@ static void mca_buckchg_jeita_monitor_work(struct work_struct *work)
 }
 
 static int
-mca_buckchg_parse_volt_para(struct device_node *node, const char *name,
+mca_buckchg_parse_volt_para(struct device *dev, struct device_node *node, const char *name,
 			    struct mca_buckchg_jeita_volt_para *volt_para)
 {
 	struct mca_buckchg_jeita_volt_data *volt_data;
@@ -717,7 +761,7 @@ mca_buckchg_parse_volt_para(struct device_node *node, const char *name,
 
 	volt_para->size = array_len / BUCKCHG_VOLTAGE_PARA_MAX;
 	volt_para->volt_data =
-		kcalloc(volt_para->size, sizeof(*volt_data), GFP_KERNEL);
+		devm_kcalloc(dev, volt_para->size, sizeof(*volt_data), GFP_KERNEL);
 	if (!volt_para->volt_data) {
 		mca_log_err("volt para no mem\n");
 		return -ENOMEM;
@@ -725,7 +769,7 @@ mca_buckchg_parse_volt_para(struct device_node *node, const char *name,
 	volt_data = volt_para->volt_data;
 	for (i = 0; i < array_len; i++) {
 		if (mca_parse_dts_string_index(node, name, i, &tmp_string))
-			return -1;
+			goto error;
 
 		row = i / BUCKCHG_VOLTAGE_PARA_MAX;
 		col = i % BUCKCHG_VOLTAGE_PARA_MAX;
@@ -751,13 +795,13 @@ mca_buckchg_parse_volt_para(struct device_node *node, const char *name,
 
 	return 0;
 error:
-	kfree(volt_data);
-	volt_data = NULL;
+	volt_para->volt_data = NULL;
+	volt_para->size = 0;
 	return -1;
 }
 
 static int
-mca_buckchg_jeita_parse_para(struct device_node *node, const char *name,
+mca_buckchg_jeita_parse_para(struct device *dev, struct device_node *node, const char *name,
 			     struct mca_buckchg_jeita_para *jeita_info)
 {
 	int array_len, row, col, i;
@@ -778,8 +822,8 @@ mca_buckchg_jeita_parse_para(struct device_node *node, const char *name,
 	}
 
 	jeita_info->size = array_len / JEITA_TEMP_PARA_MAX;
-	jeita_info->jeita_data = kcalloc(
-		jeita_info->size, sizeof(*jeita_info->jeita_data), GFP_KERNEL);
+	jeita_info->jeita_data = devm_kcalloc(dev, jeita_info->size,
+					      sizeof(*jeita_info->jeita_data), GFP_KERNEL);
 	if (!jeita_info->jeita_data) {
 		mca_log_err("temp para no mem\n");
 		return -ENOMEM;
@@ -787,7 +831,7 @@ mca_buckchg_jeita_parse_para(struct device_node *node, const char *name,
 	jeita_data = jeita_info->jeita_data;
 	for (i = 0; i < array_len; i++) {
 		if (mca_parse_dts_string_index(node, name, i, &tmp_string))
-			return -1;
+			goto error;
 
 		row = i / JEITA_TEMP_PARA_MAX;
 		col = i % JEITA_TEMP_PARA_MAX;
@@ -827,7 +871,7 @@ mca_buckchg_jeita_parse_para(struct device_node *node, const char *name,
 			break;
 		case JEITA_TEMP_PARA_VOLT_PARA_NAME:
 			if (mca_buckchg_parse_volt_para(
-				    node, tmp_string,
+				    dev, node, tmp_string,
 				    &jeita_data[row].volt_para))
 				goto error;
 			break;
@@ -857,9 +901,8 @@ mca_buckchg_jeita_parse_para(struct device_node *node, const char *name,
 
 	jeita_info->fcc_size = array_len / JEITA_TEMP_PARA_MAX;
 
-	jeita_info->jeita_ffc_data =
-		kcalloc(jeita_info->fcc_size,
-			sizeof(*jeita_info->jeita_ffc_data), GFP_KERNEL);
+	jeita_info->jeita_ffc_data = devm_kcalloc(dev, jeita_info->fcc_size,
+						  sizeof(*jeita_info->jeita_ffc_data), GFP_KERNEL);
 	if (!jeita_info->jeita_ffc_data) {
 		mca_log_err("temp para no mem\n");
 		return -ENOMEM;
@@ -867,7 +910,7 @@ mca_buckchg_jeita_parse_para(struct device_node *node, const char *name,
 	jeita_ffc_data = jeita_info->jeita_ffc_data;
 	for (i = 0; i < array_len; i++) {
 		if (mca_parse_dts_string_index(node, ffc_name, i, &tmp_string))
-			return -1;
+			goto error1;
 
 		row = i / JEITA_TEMP_PARA_MAX;
 		col = i % JEITA_TEMP_PARA_MAX;
@@ -909,7 +952,7 @@ mca_buckchg_jeita_parse_para(struct device_node *node, const char *name,
 			break;
 		case JEITA_TEMP_PARA_VOLT_PARA_NAME:
 			if (mca_buckchg_parse_volt_para(
-				    node, tmp_string,
+				    dev, node, tmp_string,
 				    &jeita_ffc_data[row].volt_para))
 				goto error1;
 			break;
@@ -928,12 +971,19 @@ mca_buckchg_jeita_parse_para(struct device_node *node, const char *name,
 			    jeita_ffc_data[i].volt_para.size);
 	return 0;
 error1:
-	kfree(jeita_ffc_data);
-	jeita_ffc_data = NULL;
+	jeita_info->jeita_ffc_data = NULL;
+	jeita_info->fcc_size = 0;
 error:
-	kfree(jeita_data);
-	jeita_data = NULL;
+	jeita_info->jeita_data = NULL;
+	jeita_info->size = 0;
 	return -1;
+}
+
+static struct device_node *jeita_replace_node(struct device_node *old,
+					      const char *name)
+{
+	of_node_put(old);
+	return of_find_node_by_name(NULL, name);
 }
 
 static int mca_buckchg_jeita_parse_dt(struct mca_buckchg_jeita_dev *info)
@@ -941,10 +991,13 @@ static int mca_buckchg_jeita_parse_dt(struct mca_buckchg_jeita_dev *info)
 	struct mca_buckchg_jeita_para *jeita_info = &info->jeita_para;
 	struct mca_buckchg_jeita_para *base_jeita_info = &info->base_jeita_para;
 	struct mca_buckchg_jeita_para *flip_jeita_info = &info->flip_jeita_para;
-	struct device_node *node = info->dev->of_node;
+	struct device_node *node = of_node_get(info->dev->of_node);
 	const struct mca_hwid *hwid = mca_get_hwid_info();
 	const char *dev_name = NULL;
-	int ret;
+	int ret = -1;
+
+	if (!node)
+		return -1;
 
 	mca_parse_dts_u32(node, "vbat_high_hyst", &(info->vbat_high_hyst),
 			  MCA_BUCKCHG_JEITA_VBAT_HIGH_HYST);
@@ -965,11 +1018,11 @@ static int mca_buckchg_jeita_parse_dt(struct mca_buckchg_jeita_dev *info)
 		of_property_read_bool(node, "has-global-batt-para");
 	if (hwid && info->has_gbl_batt_para &&
 	    hwid->country_version != CountryCN)
-		node = of_find_node_by_name(NULL, "mca_buckchg_jeita_gbl_para");
+		node = jeita_replace_node(node, "mca_buckchg_jeita_gbl_para");
 
 	if (!node) {
 		mca_log_err("node in null\n");
-		return -1;
+		goto out;
 	}
 
 	info->support_dynamic_fv =
@@ -981,64 +1034,79 @@ static int mca_buckchg_jeita_parse_dt(struct mca_buckchg_jeita_dev *info)
 		platform_fg_ops_get_device_name(FG_IC_MASTER, &dev_name);
 		if (!dev_name) {
 			mca_log_err("get device name fail, wait for it\n");
-			return -EINVAL;
+			ret = -EINVAL;
+			goto out;
 		}
 		mca_log_err("project O9 tmp test: device name: %s\n", dev_name);
 		if (!strcmp(dev_name, "2@BP")) {
-			node = of_find_node_by_name(
-				NULL, "mca_buckchg_jeita_tmp_para");
+			node = jeita_replace_node(node, "mca_buckchg_jeita_tmp_para");
 			if (!node) {
 				mca_log_err("has-tmp-batt-para node in null\n");
-				return -1;
+				goto out;
 			}
 		}
 	}
 
-	ret = mca_buckchg_jeita_parse_para(node, "jeita_para", jeita_info);
+	ret = mca_buckchg_jeita_parse_para(info->dev, node, "jeita_para", jeita_info);
+	if (ret)
+		goto out;
 	info->support_base_flip =
 		of_property_read_bool(node, "support-base-flip");
 	info->base_flip_same = of_property_read_bool(node, "base-flip-same");
 	if (info->support_base_flip) {
 		mca_log_err("support base flip, start config buckchg jeita\n");
-		ret = mca_buckchg_jeita_parse_para(node, "base_jeita_para",
+		ret = mca_buckchg_jeita_parse_para(info->dev, node, "base_jeita_para",
 						   base_jeita_info);
-		ret = mca_buckchg_jeita_parse_para(node, "flip_jeita_para",
+		if (ret)
+			goto out;
+		ret = mca_buckchg_jeita_parse_para(info->dev, node, "flip_jeita_para",
 						   flip_jeita_info);
 	}
 
+out:
+	of_node_put(node);
 	return ret;
 }
 
 static int mca_buckchg_jeita_process_event(int event, int value, void *data)
 {
 	struct mca_buckchg_jeita_dev *info = data;
+	bool locked;
 
 	if (!info)
 		return -1;
+	if (READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_info("receive event %d, value %d\n", event, value);
 	switch (event) {
 	case MCA_EVENT_USB_CONNECT:
 	case MCA_EVENT_WIRELESS_CONNECT:
-		info->online = 1;
+		cancel_delayed_work_sync(&info->monitor_work);
+		locked = mca_baa_guard_lock(&info->baa_guard);
+		WRITE_ONCE(info->online, 1);
 		info->proc_data.cur_jeita_index = -1;
 		info->proc_data.max_chg_curr = 0;
-		cancel_delayed_work_sync(&info->monitor_work);
-		schedule_delayed_work(&info->monitor_work, 0);
+		info->base_proc_data.cur_jeita_index = -1;
+		info->flip_proc_data.cur_jeita_index = -1;
+		mca_baa_guard_unlock(&info->baa_guard, locked);
+		jeita_queue(info, 0);
 		break;
 	case MCA_EVENT_USB_DISCONNECT:
 	case MCA_EVENT_WIRELESS_DISCONNECT:
-		info->online = 0;
+		WRITE_ONCE(info->online, 0);
 		cancel_delayed_work_sync(&info->monitor_work);
-		info->flip_proc_data.cur_jeita_index = 0;
+		locked = mca_baa_guard_lock(&info->baa_guard);
+		info->flip_proc_data.cur_jeita_index = -1;
 		info->flip_proc_data.temp_hys_en = 0;
 		info->flip_proc_data.max_chg_curr = -1;
-		info->base_proc_data.cur_jeita_index = 0;
+		info->base_proc_data.cur_jeita_index = -1;
 		info->base_proc_data.temp_hys_en = 0;
 		info->base_proc_data.max_chg_curr = -1;
+		mca_baa_guard_unlock(&info->baa_guard, locked);
 		break;
 	case MCA_EVENT_BATTERY_DTPT:
-		info->dtpt_status = value;
+		WRITE_ONCE(info->dtpt_status, value);
 		break;
 	default:
 		break;
@@ -1084,7 +1152,7 @@ mca_strategy_buckchg_jeita_get_normal_vterm(struct mca_buckchg_jeita_dev *info)
 	int result;
 
 	if (!info)
-		return mca_strategy_buckchg_jeita_get_normal_vterm_baa_locked(info);
+		return 0;
 	locked = mca_baa_guard_lock(&info->baa_guard);
 	result = mca_strategy_buckchg_jeita_get_normal_vterm_baa_locked(info);
 	mca_baa_guard_unlock(&info->baa_guard, locked);
@@ -1128,7 +1196,7 @@ mca_strategy_buckchg_jeita_get_ffc_iterm(struct mca_buckchg_jeita_dev *info)
 	int result;
 
 	if (!info)
-		return mca_strategy_buckchg_jeita_get_ffc_iterm_baa_locked(info);
+		return 0;
 	locked = mca_baa_guard_lock(&info->baa_guard);
 	result = mca_strategy_buckchg_jeita_get_ffc_iterm_baa_locked(info);
 	mca_baa_guard_unlock(&info->baa_guard, locked);
@@ -1172,7 +1240,7 @@ mca_strategy_buckchg_jeita_get_ffc_vterm(struct mca_buckchg_jeita_dev *info)
 	int result;
 
 	if (!info)
-		return mca_strategy_buckchg_jeita_get_ffc_vterm_baa_locked(info);
+		return 0;
 	locked = mca_baa_guard_lock(&info->baa_guard);
 	result = mca_strategy_buckchg_jeita_get_ffc_vterm_baa_locked(info);
 	mca_baa_guard_unlock(&info->baa_guard, locked);
@@ -1232,11 +1300,14 @@ static int mca_jeita_smartchg_delta_fv_callback(void *data,
 {
 	struct mca_buckchg_jeita_dev *info =
 		(struct mca_buckchg_jeita_dev *)data;
+	bool locked;
 
 	if (!data)
 		return -1;
 
+	locked = mca_baa_guard_lock(&info->baa_guard);
 	info->smartchg_data.delta_fv = effective_result;
+	mca_baa_guard_unlock(&info->baa_guard, locked);
 	mca_log_err("effective_result: %d\n", effective_result);
 
 	return 0;
@@ -1365,18 +1436,44 @@ static struct mca_smartchg_if_ops g_jeita_smartchg_if_ops = {
 	.finish_baa_para = jeita_baa_finish,
 };
 
+static void mca_buckchg_jeita_cleanup(struct mca_buckchg_jeita_dev *info)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	WRITE_ONCE(info->stopping, true);
+	spin_unlock_irqrestore(&info->work_lock, flags);
+	if (info->smart_registered)
+		mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_JEITA, info);
+	if (info->strategy_registered)
+		mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_JEITA, info);
+	cancel_delayed_work_sync(&info->monitor_work);
+	mca_detach_votables(info);
+}
+
 static int mca_buckchg_jeita_probe(struct platform_device *pdev)
 {
 	struct mca_buckchg_jeita_dev *info;
 	int ret;
-	int online = 0, wireless_online;
+	int online = 0, wireless_online = 0;
+	struct mca_smartchg_if_ops smart_ops = g_jeita_smartchg_if_ops;
+
+	guard(mutex)(&jeita_owner_lock);
+	if (jeita_owner)
+		return -EBUSY;
 
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
 	if (!info)
 		return -ENOMEM;
 
 	mca_baa_guard_init(&info->baa_guard);
+	spin_lock_init(&info->work_lock);
 	info->dev = &pdev->dev;
+	platform_set_drvdata(pdev, info);
+	INIT_DELAYED_WORK(&info->monitor_work, mca_buckchg_jeita_monitor_work);
+	info->proc_data.cur_jeita_index = -1;
+	info->base_proc_data.cur_jeita_index = -1;
+	info->flip_proc_data.cur_jeita_index = -1;
 	ret = mca_buckchg_jeita_parse_dt(info);
 	if (ret) {
 		mca_log_err("parse dts failed, ret: %d\n", ret);
@@ -1387,17 +1484,24 @@ static int mca_buckchg_jeita_probe(struct platform_device *pdev)
 				"%s buckchg_jeita parse_dt_cnt = %d\n",
 				__func__, ++parse_dt_cnt);
 			msleep(100);
-			return parse_dt_cnt <= 49 ? -EPROBE_DEFER : -1;
+			ret = parse_dt_cnt <= 49 ? -EPROBE_DEFER : -1;
 		}
+		goto err;
 	}
-	INIT_DELAYED_WORK(&info->monitor_work, mca_buckchg_jeita_monitor_work);
 	mca_buckchg_jeita_init_voter(info);
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_JEITA,
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_JEITA,
 					mca_buckchg_jeita_process_event,
 					mca_strategy_buckchg_jeita_get_status,
 					NULL, info);
-	g_jeita_smartchg_if_ops.data = info;
-	(void)mca_smartchg_if_ops_register(&g_jeita_smartchg_if_ops);
+	if (ret)
+		goto err;
+	info->strategy_registered = true;
+	smart_ops.data = info;
+	ret = mca_smartchg_if_ops_register(&smart_ops);
+	if (ret)
+		goto err;
+	info->smart_registered = true;
+	jeita_owner = info;
 
 	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 					   STRATEGY_STATUS_TYPE_ONLINE,
@@ -1408,24 +1512,31 @@ static int mca_buckchg_jeita_probe(struct platform_device *pdev)
 
 	if (online || wireless_online) {
 		info->online = 1;
-		schedule_delayed_work(&info->monitor_work, 0);
+		jeita_queue(info, 0);
 		return 0;
 	}
 
 	if (!info->voter_ok)
-		schedule_delayed_work(
-			&info->monitor_work,
-			msecs_to_jiffies(
-				MCA_BUCKCHG_JEITA_INIT_VOTER_INTERVAL));
+		jeita_queue(info, msecs_to_jiffies(MCA_BUCKCHG_JEITA_INIT_VOTER_INTERVAL));
 	mca_log_err("probe ok\n");
 	return 0;
+err:
+	mca_buckchg_jeita_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
+	return ret;
 }
 
 static int mca_buckchg_jeita_remove(struct platform_device *pdev)
 {
-	void *info = platform_get_drvdata(pdev);
+	struct mca_buckchg_jeita_dev *info = platform_get_drvdata(pdev);
 
-	mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_JEITA, info);
+	guard(mutex)(&jeita_owner_lock);
+	if (info) {
+		mca_buckchg_jeita_cleanup(info);
+		if (jeita_owner == info)
+			jeita_owner = NULL;
+	}
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

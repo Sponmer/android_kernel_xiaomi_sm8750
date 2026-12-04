@@ -48,6 +48,8 @@
 #include <mca/strategy/strategy_wireless_class.h>
 #include "hwid.h"
 #include "inc/mca_quick_wireless.h"
+#include "../../mca_common/mca_charge_if_lifecycle.h"
+#include "../../mca_common/mca_voter_lifecycle.h"
 #include <mca/platform/platform_loadsw_class.h>
 
 #ifndef MCA_LOG_TAG
@@ -3042,7 +3044,10 @@ mca_wireless_quick_charge_parse_dt(struct mca_wireless_quick_charge_info *info)
 static void mca_wireless_quick_charge_force_stop_charging(
 	struct mca_wireless_quick_charge_info *info)
 {
-	cancel_delayed_work_sync(&info->monitor_work);
+	if (current_work() == &info->monitor_work.work)
+		cancel_delayed_work(&info->monitor_work);
+	else
+		cancel_delayed_work_sync(&info->monitor_work);
 	mca_wireless_quick_charge_stop_charging(info);
 }
 
@@ -3237,6 +3242,15 @@ static struct mca_smartchg_if_ops g_quick_wireless_smartchg_if_ops = {
 	.finish_baa_para = mca_wireless_quick_charge_smartchg_baa_finish,
 };
 
+static void mca_wireless_quick_charge_cleanup(struct mca_wireless_quick_charge_info *info)
+{
+	mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_WL_QC, info);
+	mca_charge_if_ops_unregister("wl_quick", info);
+	mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_QUICK_WIRELESS, info);
+	cancel_delayed_work_sync(&info->monitor_work);
+	mca_detach_votables(info);
+}
+
 static int mca_wireless_quick_charge_probe(struct platform_device *pdev)
 {
 	int ret = 0;
@@ -3257,30 +3271,38 @@ static int mca_wireless_quick_charge_probe(struct platform_device *pdev)
 	mca_baa_guard_init(&info->baa_guard);
 	info->dev = &pdev->dev;
 	platform_set_drvdata(pdev, info);
+	INIT_DELAYED_WORK(&info->monitor_work,
+			  mca_wireless_quick_charge_monitor_work);
+
 	ret = mca_wireless_quick_charge_parse_dt(info);
 	if (ret) {
 		mca_log_err("parst dts failed\n");
-		return ret;
+		goto err_cleanup;
 	}
 
 	ret = mca_wireless_quick_charge_create_voter(info);
 	if (ret) {
 		mca_log_info("init voter fail, wait for it\n");
-		return -EPROBE_DEFER;
+		ret = -EPROBE_DEFER;
+		goto err_cleanup;
 	}
 
-	INIT_DELAYED_WORK(&info->monitor_work,
-			  mca_wireless_quick_charge_monitor_work);
 
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_QUICK_WIRELESS,
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_QUICK_WIRELESS,
 					mca_wireless_quick_charge_process_event,
 					mca_wireless_quick_charge_get_status,
 					NULL, info);
+	if (ret)
+		goto err_cleanup;
 
 	g_quick_wireless_if_ops.data = info;
-	(void)mca_charge_if_ops_register(&g_quick_wireless_if_ops);
+	ret = mca_charge_if_ops_register(&g_quick_wireless_if_ops);
+	if (ret)
+		goto err_cleanup;
 	g_quick_wireless_smartchg_if_ops.data = info;
-	mca_smartchg_if_ops_register(&g_quick_wireless_smartchg_if_ops);
+	ret = mca_smartchg_if_ops_register(&g_quick_wireless_smartchg_if_ops);
+	if (ret)
+		goto err_cleanup;
 
 	info->proc_data.sw_qc_ichg = 15600;
 	info->proc_data.sw_thermal_ichg = 15600;
@@ -3288,13 +3310,19 @@ static int mca_wireless_quick_charge_probe(struct platform_device *pdev)
 	mca_log_err("probe End\n");
 
 	return 0;
+
+err_cleanup:
+	mca_wireless_quick_charge_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
+	return ret;
 }
 
 static int mca_wireless_quick_charge_remove(struct platform_device *pdev)
 {
-	void *info = platform_get_drvdata(pdev);
+	struct mca_wireless_quick_charge_info *info = platform_get_drvdata(pdev);
 
-	mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_WL_QC, info);
+	mca_wireless_quick_charge_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

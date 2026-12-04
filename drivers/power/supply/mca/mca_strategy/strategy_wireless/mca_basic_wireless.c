@@ -29,6 +29,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/kthread.h>
+#include <linux/srcu.h>
 #include <linux/workqueue.h>
 #include <linux/power_supply.h>
 #include <linux/platform_device.h>
@@ -56,8 +57,12 @@
 #include <mca/common/mca_hwid.h>
 #include <mca/smartchg/smart_chg_class.h>
 #include <mca/protocol/protocol_pd_class.h>
-//#include "hwid.h"
+#include <hwid.h>
+#include "../../mca_hardware_ic/wireless_ic/nuvolta_1652/inc/haotian_vendor_ids.h"
 #include <mca/common/mca_workqueue.h>
+
+#include "../../mca_common/mca_voter_lifecycle.h"
+#include "../../mca_common/mca_charge_if_lifecycle.h"
 
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "mca_basic_wireless"
@@ -67,7 +72,43 @@ static void strategy_wireless_rx_fastcharge_work(struct work_struct *work);
 static void strategy_wireless_mutex_unlock_work(struct work_struct *work);
 static void strategy_wireless_sw_cv_stop(struct strategy_wireless_dev *info);
 
-static struct strategy_wireless_dev *g_basic_wls_info;
+static struct strategy_wireless_dev __rcu *g_basic_wls_info;
+DEFINE_STATIC_SRCU(basic_wls_srcu);
+static DEFINE_MUTEX(basic_wls_probe_lock);
+
+enum basic_wls_resource {
+	BASIC_WLS_WAKEUP = BIT(0),
+	BASIC_WLS_STRATEGY = BIT(1),
+	BASIC_WLS_CHARGE_IF = BIT(2),
+	BASIC_WLS_SMART_IF = BIT(3),
+	BASIC_WLS_SYSFS = BIT(4),
+};
+
+enum basic_wls_queue {
+	BASIC_WLS_SYSTEM_QUEUE,
+	BASIC_WLS_MCA_QUEUE,
+	BASIC_WLS_MOD_QUEUE,
+};
+
+static bool wls_queue(struct strategy_wireless_dev *info,
+		      struct delayed_work *work,
+		      unsigned long delay, enum basic_wls_queue queue)
+{
+	unsigned long flags;
+	bool ret = false;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	if (!info->stopping) {
+		if (queue == BASIC_WLS_MCA_QUEUE)
+			ret = mca_queue_delayed_work(work, delay);
+		else if (queue == BASIC_WLS_MOD_QUEUE)
+			ret = mod_delayed_work(system_wq, work, delay);
+		else
+			ret = schedule_delayed_work(work, delay);
+	}
+	spin_unlock_irqrestore(&info->work_lock, flags);
+	return ret;
+}
 
 static int strategy_wireless_input_suspend(struct mca_votable *votable,
 					   void *data, int effective_result,
@@ -190,9 +231,9 @@ static struct mca_charge_if_ops g_strategy_wireless_if_ops = {
 	.get_charge_current_limit = strategy_wireless_if_get_chg_cur,
 };
 
-static int strategy_wireless_get_sys_op_mode(enum sys_op_mode *sys_mode_type)
+static int strategy_wireless_get_sys_op_mode(struct strategy_wireless_dev *info,
+					     enum sys_op_mode *sys_mode_type)
 {
-	struct strategy_wireless_dev *info = g_basic_wls_info;
 
 	if (!sys_mode_type)
 		return -1;
@@ -257,16 +298,20 @@ static int strategy_wireless_quiet_sts_func(struct strategy_wireless_dev *info)
 		platform_class_wireless_set_tx_fan_speed(
 			WIRELESS_ROLE_MASTER, SMARTCHG_WLS_NORMAL_FAN_SPEED);
 	}
-	schedule_delayed_work(&info->mutex_unlock_work, msecs_to_jiffies(3000));
+	wls_queue(info, &info->mutex_unlock_work,
+		  msecs_to_jiffies(3000), BASIC_WLS_SYSTEM_QUEUE);
 	return 0;
 }
 
 int strategy_class_wireless_ops_get_adapter_power(
 	struct wls_adapter_power_cap *adapter_power)
 {
-	struct strategy_wireless_dev *info = g_basic_wls_info;
+	struct strategy_wireless_dev *info;
 
-	if (!info)
+	guard(srcu)(&basic_wls_srcu);
+	info = srcu_dereference(g_basic_wls_info, &basic_wls_srcu);
+
+	if (!info || !adapter_power)
 		return -1;
 
 	memcpy(adapter_power, &info->proc_data.wireless_power,
@@ -278,9 +323,12 @@ EXPORT_SYMBOL(strategy_class_wireless_ops_get_adapter_power);
 
 int strategy_class_wireless_ops_set_parallel_charge(bool parallel_charge_flag)
 {
-	struct strategy_wireless_dev *info = g_basic_wls_info;
+	struct strategy_wireless_dev *info;
 	int delay_ms;
 	int ret = 0;
+
+	guard(srcu)(&basic_wls_srcu);
+	info = srcu_dereference(g_basic_wls_info, &basic_wls_srcu);
 
 	if (!info)
 		return -1;
@@ -297,8 +345,8 @@ int strategy_class_wireless_ops_set_parallel_charge(bool parallel_charge_flag)
 
 	if (parallel_charge_flag) {
 		if (info->proc_data.adapter_type >= ADAPTER_XIAOMI_PD_50W)
-			schedule_delayed_work(&info->max_power_control_work,
-					      msecs_to_jiffies(delay_ms));
+			wls_queue(info, &info->max_power_control_work,
+				  msecs_to_jiffies(delay_ms), BASIC_WLS_SYSTEM_QUEUE);
 	} else
 		cancel_delayed_work_sync(&info->max_power_control_work);
 
@@ -308,14 +356,17 @@ EXPORT_SYMBOL(strategy_class_wireless_ops_set_parallel_charge);
 
 int strategy_class_wireless_ops_get_wls_type(int *wls_type)
 {
-	struct strategy_wireless_dev *info = g_basic_wls_info;
+	struct strategy_wireless_dev *info;
 	enum sys_op_mode mode_type = SYS_OP_MODE_INVALID;
 	int ret = 0;
 
-	if (!info)
+	guard(srcu)(&basic_wls_srcu);
+	info = srcu_dereference(g_basic_wls_info, &basic_wls_srcu);
+
+	if (!info || !wls_type)
 		return -1;
 
-	ret = strategy_wireless_get_sys_op_mode(&mode_type);
+	ret = strategy_wireless_get_sys_op_mode(info, &mode_type);
 	if (!ret) {
 		switch (mode_type) {
 		case SYS_OP_MODE_BPP:
@@ -339,10 +390,13 @@ EXPORT_SYMBOL(strategy_class_wireless_ops_get_wls_type);
 
 int strategy_class_wireless_ops_get_adapter_charger_mode(int *cp_charger_mode)
 {
-	struct strategy_wireless_dev *info = g_basic_wls_info;
+	struct strategy_wireless_dev *info;
 	int num;
 
-	if (!info)
+	guard(srcu)(&basic_wls_srcu);
+	info = srcu_dereference(g_basic_wls_info, &basic_wls_srcu);
+
+	if (!info || !cp_charger_mode)
 		return -1;
 
 	num = strategy_wireless_get_compatible_info(info);
@@ -406,9 +460,12 @@ EXPORT_SYMBOL(strategy_class_wireless_ops_get_adapter_charger_mode);
 
 void strategy_wireless_enable_cp_error_irq(unsigned int enable)
 {
-	struct strategy_wireless_dev *info = g_basic_wls_info;
+	struct strategy_wireless_dev *info;
 	unsigned int en = enable & 1;
 	int ret1, ret2, ret3, ret4;
+
+	guard(srcu)(&basic_wls_srcu);
+	info = srcu_dereference(g_basic_wls_info, &basic_wls_srcu);
 
 	if (!info || !info->support_base_flip)
 		return;
@@ -426,9 +483,12 @@ EXPORT_SYMBOL(strategy_wireless_enable_cp_error_irq);
 
 void strategy_class_wireless_op_get_rx_iout_limit(int *rx_iout_limit_ma)
 {
-	struct strategy_wireless_dev *info = g_basic_wls_info;
+	struct strategy_wireless_dev *info;
 
-	if (!info)
+	guard(srcu)(&basic_wls_srcu);
+	info = srcu_dereference(g_basic_wls_info, &basic_wls_srcu);
+
+	if (!info || !rx_iout_limit_ma)
 		return;
 
 	switch (info->proc_data.adapter_type) {
@@ -485,7 +545,7 @@ static int strategy_wireless_msleep(int ms, struct strategy_wireless_dev *info)
 	count = ms / 10;
 
 	for (i = 0; i < count; i++) {
-		if (!info->online)
+		if (READ_ONCE(info->stopping) || !info->online)
 			return -1;
 		usleep_range(9900, 11000);
 	}
@@ -670,6 +730,11 @@ strategy_wireless_add_trans_task_to_queue(struct strategy_wireless_dev *info,
 	mca_log_info("add: data flag: 0x%02x, value: %d\n", data_flag, value);
 
 	spin_lock(&info->list_lock);
+	if (READ_ONCE(info->stopping)) {
+		spin_unlock(&info->list_lock);
+		kfree(node);
+		return;
+	}
 	node->data_flag = data_flag;
 	node->value = value;
 	list_add_tail(&node->lnode, &info->header);
@@ -1220,8 +1285,8 @@ static int strategy_wireless_adapter_handle(struct strategy_wireless_dev *info)
 		}
 	}
 
-	schedule_delayed_work(&info->wireless_loop_work,
-			      msecs_to_jiffies(1000));
+	wls_queue(info, &info->wireless_loop_work,
+		  msecs_to_jiffies(1000), BASIC_WLS_SYSTEM_QUEUE);
 
 	return 0;
 }
@@ -1252,7 +1317,8 @@ strategy_wireless_update_soc_to_tx(struct strategy_wireless_dev *info)
 	(void)platform_class_wireless_send_transparent_data(
 		WIRELESS_ROLE_MASTER, data, data_length);
 
-	schedule_delayed_work(&info->mutex_unlock_work, msecs_to_jiffies(2000));
+	wls_queue(info, &info->mutex_unlock_work,
+		  msecs_to_jiffies(2000), BASIC_WLS_SYSTEM_QUEUE);
 }
 
 static void
@@ -1433,7 +1499,8 @@ strategy_wireless_send_frequency_request(struct strategy_wireless_dev *info,
 	ret = platform_class_wireless_send_transparent_data(
 		WIRELESS_ROLE_MASTER, send_value, ARRAY_SIZE(send_value));
 	mca_log_info("%d\n", frequence_khz);
-	schedule_delayed_work(&info->mutex_unlock_work, msecs_to_jiffies(2000));
+	wls_queue(info, &info->mutex_unlock_work,
+		  msecs_to_jiffies(2000), BASIC_WLS_SYSTEM_QUEUE);
 
 	return ret;
 }
@@ -1462,7 +1529,8 @@ strategy_wireless_send_vout_range_request(struct strategy_wireless_dev *info,
 		WIRELESS_ROLE_MASTER, send_value, ARRAY_SIZE(send_value));
 	mca_log_info("%d\n", max_voltage_mv);
 
-	schedule_delayed_work(&info->mutex_unlock_work, msecs_to_jiffies(2000));
+	wls_queue(info, &info->mutex_unlock_work,
+		  msecs_to_jiffies(2000), BASIC_WLS_SYSTEM_QUEUE);
 
 	return ret;
 }
@@ -1500,8 +1568,8 @@ strategy_wireless_transparent_success(struct strategy_wireless_dev *info)
 		}
 		info->proc_data.pre_fastchg = true;
 		ret = strategy_wireless_adapter_handle(info);
-		schedule_delayed_work(&info->update_wireless_thermal_work,
-				      msecs_to_jiffies(0));
+		wls_queue(info, &info->update_wireless_thermal_work,
+			  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 		info->proc_data.current_for_tx_cmd = TX_CMD_TYPE_NONE;
 		mca_log_info("limit success\n");
 		break;
@@ -1539,6 +1607,7 @@ strategy_wireless_cmd_type_f5_func(struct strategy_wireless_dev *info, bool en)
 static int strategy_wireless_help_fcc_change(struct strategy_wireless_dev *info,
 					     u8 *receive_data)
 {
+	struct adapter_cmd_type_info *cmd_type;
 	int ret = 0;
 	int i;
 	int tx_adapter = info->proc_data.adapter_type;
@@ -1561,12 +1630,19 @@ static int strategy_wireless_help_fcc_change(struct strategy_wireless_dev *info,
 		return -1;
 	}
 
+	cmd_type = &info->cmd_type_info[i];
+	if (tx_adapter < 0 || tx_adapter >= cmd_type->num_adapters) {
+		mca_log_err("invalid adapter %d for cmd_type_%02x\n",
+			    tx_adapter, receive_data[2]);
+		return -EINVAL;
+	}
+
 	info->proc_data.current_for_adapter_cmd = receive_data[2];
 	mca_log_info("current for adapter cmd:0x%x\n",
 		     info->proc_data.current_for_adapter_cmd);
 
-	icl_setting = info->cmd_type_info[i].cmd_fx[tx_adapter].icl_setting;
-	fcc_setting = info->cmd_type_info[i].cmd_fx[tx_adapter].fcc_setting;
+	icl_setting = cmd_type->cmd_fx[tx_adapter].icl_setting;
+	fcc_setting = cmd_type->cmd_fx[tx_adapter].fcc_setting;
 
 	force_6v_result =
 		mca_get_client_vote(info->force_vout_6v_voter, "cmd_type");
@@ -1651,9 +1727,8 @@ strategy_wireless_transparent_fail(struct strategy_wireless_dev *info)
 			strategy_wireless_add_trans_task_to_queue(
 				info, TRANS_DATA_FLAG_VOUT_RANGE,
 				info->proc_data.tx_voltage);
-			schedule_delayed_work(
-				&info->update_wireless_thermal_work,
-				msecs_to_jiffies(0));
+			wls_queue(info, &info->update_wireless_thermal_work,
+				  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 			mca_log_info("voltage_range 20V,is_2_1_mode :%d\n",
 				     info->proc_data.is_2_1_mode);
 		}
@@ -2155,8 +2230,8 @@ static void strategy_wireless_enable_vdd(struct strategy_wireless_dev *info,
 		MAIN_BUCK_CHARGER, info->proc_data.boost_wireless_vdd);
 	if (ret) {
 		mca_log_err("set wireless vdd boost fail, retry\n");
-		schedule_delayed_work(&info->set_vdd_flag_work,
-				      msecs_to_jiffies(500));
+		wls_queue(info, &info->set_vdd_flag_work,
+			  msecs_to_jiffies(500), BASIC_WLS_SYSTEM_QUEUE);
 	}
 
 	msleep(20);
@@ -2278,13 +2353,22 @@ strategy_wireless_pre_authen_process(struct strategy_wireless_dev *info)
 	mca_event_report_uevent(&event_data);
 }
 
+static int strategy_wireless_local_vendor(int vendor)
+{
+	const struct mca_hwid *hwid = mca_get_hwid_info();
+
+	if (hwid && hwid->platform_version == HARDWARE_PROJECT_O2)
+		return haotian_nuvolta_local_vendor(vendor);
+	return vendor;
+}
+
 static void strategy_wireless_power_good_on(struct strategy_wireless_dev *info)
 {
 	bool fw_update = false;
 	int len = 0, ret = 0;
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
 	struct mca_event_notify_data event_data = { 0 };
-	int wls_input_suspend;
+	int wls_input_suspend, project_vendor;
 	int power_good_flag = 0;
 
 	mca_log_err("wireless power_good_on\n");
@@ -2304,8 +2388,12 @@ static void strategy_wireless_power_good_on(struct strategy_wireless_dev *info)
 		}
 	}
 	platform_class_loadsw_set_lowpower_mode(LOADSW_ROLE_MASTER, false);
-	(void)platform_class_wireless_get_project_vendor(WIRELESS_ROLE_MASTER,
-							 &info->project_vendor);
+	ret = platform_class_wireless_get_project_vendor(WIRELESS_ROLE_MASTER,
+							 &project_vendor);
+	if (ret >= 0)
+		info->project_vendor = strategy_wireless_local_vendor(project_vendor);
+	else
+		mca_log_err("wireless project vendor read failed: %d\n", ret);
 	(void)platform_class_cp_get_chip_vendor(CP_ROLE_MASTER,
 						&info->cp_chip_vendor);
 	if (!info->cp_chip_vendor)
@@ -2319,8 +2407,10 @@ static void strategy_wireless_power_good_on(struct strategy_wireless_dev *info)
 	mca_vote(info->charge_limit_voter, "volt_thermal_limit", false, 0);
 
 	strategy_wireless_icl_setting(info, true, 0);
-	schedule_delayed_work(&info->monitor_work, msecs_to_jiffies(150));
-	schedule_delayed_work(&info->trans_data_work, msecs_to_jiffies(0));
+	wls_queue(info, &info->monitor_work,
+		  msecs_to_jiffies(150), BASIC_WLS_SYSTEM_QUEUE);
+	wls_queue(info, &info->trans_data_work,
+		  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 
 	cancel_delayed_work_sync(&info->renegociation_work);
 
@@ -2341,11 +2431,15 @@ static void strategy_wireless_power_good_on(struct strategy_wireless_dev *info)
 	}
 
 	//check fw_version
-	platform_class_wireless_check_firmware_state(WIRELESS_ROLE_MASTER,
-						     &fw_update);
+	ret = platform_class_wireless_check_firmware_state(WIRELESS_ROLE_MASTER,
+							   &fw_update);
+	if (ret < 0) {
+		mca_log_err("cannot check wireless firmware state: %d\n", ret);
+		return;
+	}
 	if (fw_update)
-		schedule_delayed_work(&info->wls_fw_state_work,
-				      msecs_to_jiffies(10000));
+		wls_queue(info, &info->wls_fw_state_work,
+			  msecs_to_jiffies(10000), BASIC_WLS_SYSTEM_QUEUE);
 	else {
 		mca_wireless_rev_set_firmware_state(FIRMWARE_NO_UPDATE);
 		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
@@ -2493,8 +2587,8 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 				info->proc_data.epp, rsv01da);
 		}
 
-		schedule_delayed_work(&info->update_wireless_thermal_work,
-				      msecs_to_jiffies(0));
+		wls_queue(info, &info->update_wireless_thermal_work,
+			  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 		ret = platform_class_wireless_get_tx_max_power(
 			WIRELESS_ROLE_MASTER, &info->proc_data.tx_max_power);
 		if (ret)
@@ -2502,8 +2596,8 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 
 		if (info->proc_data.epp) {
 			strategy_wireless_icl_setting(info, true, 200);
-			schedule_delayed_work(&info->wls_drawload_work,
-					      msecs_to_jiffies(300));
+			wls_queue(info, &info->wls_drawload_work,
+				  msecs_to_jiffies(300), BASIC_WLS_SYSTEM_QUEUE);
 		} else {
 			if (info->project_vendor == WLS_CHIP_VENDOR_FUDA1651)
 				strategy_wireless_stepper_pmic_icl(
@@ -2513,8 +2607,8 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 				 info->project_vendor ==
 					 WLS_CHIP_VENDOR_FUDA1661) {
 				strategy_wireless_icl_setting(info, true, 250);
-				schedule_delayed_work(&info->wls_drawload_work,
-						      msecs_to_jiffies(300));
+				wls_queue(info, &info->wls_drawload_work,
+					  msecs_to_jiffies(300), BASIC_WLS_SYSTEM_QUEUE);
 			} else
 				strategy_wireless_stepper_pmic_icl(
 					info, 250, 750, 100, 20);
@@ -2636,9 +2730,8 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 				event_data.event_len = len;
 				mca_event_report_uevent(&event_data);
 
-				schedule_delayed_work(
-					&info->report_soc_decimal_work,
-					msecs_to_jiffies(0));
+				wls_queue(info, &info->report_soc_decimal_work,
+					  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 			}
 
 			if (info->proc_data.adapter_type >= ADAPTER_XIAOMI_QC3)
@@ -2652,21 +2745,18 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 							500;
 			if (info->proc_data.adapter_type >=
 			    ADAPTER_XIAOMI_PD_50W)
-				schedule_delayed_work(
-					&info->renegociation_work,
-					msecs_to_jiffies(interval));
+				wls_queue(info, &info->renegociation_work,
+					  msecs_to_jiffies(interval), BASIC_WLS_SYSTEM_QUEUE);
 			else {
 				strategy_wireless_adapter_handle(info);
-				schedule_delayed_work(
-					&info->rx_fastcharge_work,
-					msecs_to_jiffies(interval));
+				wls_queue(info, &info->rx_fastcharge_work,
+					  msecs_to_jiffies(interval), BASIC_WLS_SYSTEM_QUEUE);
 			}
 		} else {
 			mca_log_info("authen failed!\n");
 			strategy_wireless_adapter_handle(info);
-			schedule_delayed_work(
-				&info->update_wireless_thermal_work,
-				msecs_to_jiffies(0));
+			wls_queue(info, &info->update_wireless_thermal_work,
+				  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 			info->proc_data.fc_done = true;
 			if (info->support_hall &&
 			    info->proc_data.magnetic_case_flag)
@@ -2682,8 +2772,8 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 	case RX_INT_RENEGO_FAIL:
 		mca_log_info("RX_INT_RENEGO_FAIL\n");
 		cancel_delayed_work_sync(&info->renegociation_work);
-		schedule_delayed_work(&info->renegociation_work,
-				      msecs_to_jiffies(0));
+		wls_queue(info, &info->renegociation_work,
+			  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 		break;
 	case RX_INT_FAST_CHARGE:
 		mca_log_err("RX_INT_FAST_CHARGE\n");
@@ -2708,9 +2798,8 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 					strategy_wireless_adapter_handle(info);
 					strategy_wireless_set_rx_vout(info,
 								      8000);
-					schedule_delayed_work(
-						&info->update_wireless_thermal_work,
-						msecs_to_jiffies(0));
+					wls_queue(info, &info->update_wireless_thermal_work,
+						  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 				} else {
 					info->proc_data.current_for_tx_cmd =
 						TX_CMD_TYPE_FREQUENCE;
@@ -2724,9 +2813,8 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 			} else {
 				info->proc_data.pre_fastchg = true;
 				strategy_wireless_adapter_handle(info);
-				schedule_delayed_work(
-					&info->update_wireless_thermal_work,
-					msecs_to_jiffies(0));
+				wls_queue(info, &info->update_wireless_thermal_work,
+					  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 			}
 
 			(void)platform_class_buckchg_ops_get_otg_boost_src(
@@ -2743,13 +2831,12 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 				   ADAPTER_XIAOMI_PD_40W &&
 			   info->proc_data.set_fastcharge_vout_cnt <
 				   FAST_CHARGE_RETRY_MAX_CNT)
-			schedule_delayed_work(&info->rx_fastcharge_work,
-					      msecs_to_jiffies(0));
+			wls_queue(info, &info->rx_fastcharge_work,
+				  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 		else {
 			strategy_wireless_adapter_handle(info);
-			schedule_delayed_work(
-				&info->update_wireless_thermal_work,
-				msecs_to_jiffies(0));
+			wls_queue(info, &info->update_wireless_thermal_work,
+				  msecs_to_jiffies(0), BASIC_WLS_SYSTEM_QUEUE);
 		}
 
 		if (info->proc_data.fc_flag ||
@@ -2849,8 +2936,8 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 		break;
 	case RX_INT_OCP_OTP_ALARM:
 		mca_log_info("RX_INT_OCP_OTP_ALARM\n");
-		schedule_delayed_work(&info->rx_alarm_work,
-				      msecs_to_jiffies(500));
+		wls_queue(info, &info->rx_alarm_work,
+			  msecs_to_jiffies(500), BASIC_WLS_SYSTEM_QUEUE);
 		break;
 	case RX_INT_POWER_OFF:
 		(void)platform_class_wireless_get_poweroff_err_code(
@@ -2905,10 +2992,11 @@ strategy_wireless_split_irq_index(struct strategy_wireless_dev *info,
 				  int int_index)
 {
 	struct strategy_wireless_irq_node *irq_node;
+	u32 pending = (u32)int_index;
 	int bit = 0;
 
-	for (; int_index >= 1; int_index >>= 1, bit++) {
-		if (!(int_index & 0x1))
+	for (; pending; pending >>= 1, bit++) {
+		if (!(pending & 0x1))
 			continue;
 
 		irq_node = kmalloc(sizeof(*irq_node), GFP_KERNEL);
@@ -2917,12 +3005,17 @@ strategy_wireless_split_irq_index(struct strategy_wireless_dev *info,
 			continue;
 		}
 
-		irq_node->int_mask = 1 << bit;
+		irq_node->int_mask = BIT(bit);
 		mca_log_info("queue irq node, int_mask = 0x%x\n",
 			     irq_node->int_mask);
 
 		spin_lock(&info->list_lock);
-		list_add(&irq_node->node, &info->header);
+		if (READ_ONCE(info->stopping)) {
+			spin_unlock(&info->list_lock);
+			kfree(irq_node);
+			break;
+		}
+		list_add(&irq_node->node, &info->irq_header);
 		info->irq_node_cnt++;
 		spin_unlock(&info->list_lock);
 	}
@@ -2935,8 +3028,8 @@ static int strategy_wireless_process_irq(struct strategy_wireless_dev *info)
 	struct strategy_wireless_irq_node *irq_node;
 
 	spin_lock(&info->list_lock);
-	while (!list_empty(&info->header)) {
-		irq_node = list_first_entry(&info->header,
+	while (!list_empty(&info->irq_header)) {
+		irq_node = list_first_entry(&info->irq_header,
 					    struct strategy_wireless_irq_node,
 					    node);
 		list_del(&irq_node->node);
@@ -2951,7 +3044,7 @@ static int strategy_wireless_process_irq(struct strategy_wireless_dev *info)
 	}
 	spin_unlock(&info->list_lock);
 
-	return !info->wl_irq_running;
+	return READ_ONCE(info->stopping) || !READ_ONCE(info->wl_irq_running);
 }
 
 static void strategy_wireless_process_irq_work(struct work_struct *work)
@@ -2959,8 +3052,9 @@ static void strategy_wireless_process_irq_work(struct work_struct *work)
 	struct strategy_wireless_dev *info = container_of(
 		work, struct strategy_wireless_dev, process_irq_work.work);
 
-	while (info->wl_irq_running)
+	while (!READ_ONCE(info->stopping) && READ_ONCE(info->wl_irq_running))
 		wait_event(info->wait_que,
+			   READ_ONCE(info->stopping) ||
 			   strategy_wireless_process_irq(info));
 }
 
@@ -3021,8 +3115,8 @@ strategy_wireless_process_soc_limit_change(int value,
 			 soc_limit_stepper_table[cur_step].icl_value);
 		if (cur_step != SOC_LIMIT_MAX_STEP) {
 			mca_vote(info->chg_enable_voter, "soc_limit", false, 0);
-			schedule_delayed_work(&info->soc_limit_stepper_work,
-					      msecs_to_jiffies(4000));
+			wls_queue(info, &info->soc_limit_stepper_work,
+				  msecs_to_jiffies(4000), BASIC_WLS_SYSTEM_QUEUE);
 		} else
 			mca_vote(info->chg_enable_voter, "soc_limit", true, 0);
 	}
@@ -3074,7 +3168,7 @@ static int strategy_wireless_process_event(int event, int value, void *data)
 	int ret = 0;
 	struct mca_votable *qcchg_disable_voter = NULL;
 
-	if (!data)
+	if (!data || READ_ONCE(info->stopping))
 		return -1;
 
 	mca_log_info("receive event %d, value %d\n", event, value);
@@ -3100,7 +3194,8 @@ static int strategy_wireless_process_event(int event, int value, void *data)
 		mca_log_info("receive batt_auth event, value %d\n", value);
 		mca_vote(info->charge_limit_voter, "batt_auth", false, 0);
 		if (info->online)
-			mod_delayed_work(system_wq, &info->monitor_work, 0);
+			wls_queue(info, &info->monitor_work,
+				  0, BASIC_WLS_MOD_QUEUE);
 		break;
 	case MCA_EVENT_CHARGE_ABNORMAL:
 		mca_log_info("adsp crash, stop charging\n");
@@ -3118,8 +3213,8 @@ static int strategy_wireless_process_event(int event, int value, void *data)
 			if (ret) {
 				mca_log_err(
 					"set wireless vdd boost fail, retry\n");
-				schedule_delayed_work(&info->set_vdd_flag_work,
-						      msecs_to_jiffies(500));
+				wls_queue(info, &info->set_vdd_flag_work,
+					  msecs_to_jiffies(500), BASIC_WLS_SYSTEM_QUEUE);
 			}
 		}
 		break;
@@ -3236,7 +3331,8 @@ strategy_wireless_send_tx_q_value_request(struct strategy_wireless_dev *info)
 	ret = platform_class_wireless_send_tx_q_value(WIRELESS_ROLE_MASTER,
 						      send_value);
 
-	schedule_delayed_work(&info->mutex_unlock_work, msecs_to_jiffies(2000));
+	wls_queue(info, &info->mutex_unlock_work,
+		  msecs_to_jiffies(2000), BASIC_WLS_SYSTEM_QUEUE);
 	return ret;
 }
 
@@ -3384,9 +3480,8 @@ static void strategy_wireless_sw_cv_start(struct strategy_wireless_dev *info)
 {
 	info->sw_cv_running = true;
 	mca_vote(info->charge_limit_voter, "sw_cv", false, 0);
-	mca_queue_delayed_work(
-		&info->sw_cv_work,
-		msecs_to_jiffies(CHARGE_SW_CV_WORK_FAST_INTERVAL));
+	wls_queue(info, &info->sw_cv_work,
+		  msecs_to_jiffies(CHARGE_SW_CV_WORK_FAST_INTERVAL), BASIC_WLS_MCA_QUEUE);
 }
 
 static void strategy_wireless_sw_cv_stop(struct strategy_wireless_dev *info)
@@ -3514,10 +3609,9 @@ static void strategy_wireless_monitor_work(struct work_struct *work)
 		if (info->support_base_flip) {
 			info->sw_cv_running = true;
 			mca_vote(info->charge_limit_voter, "sw_cv", false, 0);
-			mca_queue_delayed_work(
-				&info->base_flip_sw_cv_work,
-				msecs_to_jiffies(
-					CHARGE_SW_CV_WORK_FAST_INTERVAL));
+			wls_queue(info, &info->base_flip_sw_cv_work,
+				  msecs_to_jiffies(CHARGE_SW_CV_WORK_FAST_INTERVAL),
+				  BASIC_WLS_MCA_QUEUE);
 		} else {
 			strategy_wireless_sw_cv_start(info);
 		}
@@ -3533,7 +3627,8 @@ static void strategy_wireless_monitor_work(struct work_struct *work)
 		interval = MCA_WLS_CHG_MONITOR_WORK_FAST_INTERVAL;
 
 out:
-	schedule_delayed_work(&info->monitor_work, msecs_to_jiffies(interval));
+	wls_queue(info, &info->monitor_work,
+		  msecs_to_jiffies(interval), BASIC_WLS_SYSTEM_QUEUE);
 }
 
 #define FCC_STEP 50
@@ -3587,7 +3682,8 @@ static void strategy_wireless_buckchg_sw_cv_workfunc(struct work_struct *work)
 			vterm + info->pmic_fv_compensation - FV_STEP);
 	}
 
-	mca_queue_delayed_work(&info->sw_cv_work, msecs_to_jiffies(interval));
+	wls_queue(info, &info->sw_cv_work,
+		  msecs_to_jiffies(interval), BASIC_WLS_MCA_QUEUE);
 }
 
 static void strategy_wireless_buckchg_base_flip_sw_cv_workfunc(
@@ -3671,8 +3767,8 @@ cv:
 			actual_vterm + compensa_fv - cnt * fv_step);
 	}
 
-	mca_queue_delayed_work(&info->base_flip_sw_cv_work,
-			       msecs_to_jiffies(interval));
+	wls_queue(info, &info->base_flip_sw_cv_work,
+		  msecs_to_jiffies(interval), BASIC_WLS_MCA_QUEUE);
 }
 
 static void strategy_wireless_get_adapter_work(struct work_struct *work)
@@ -3692,7 +3788,8 @@ static void strategy_wireless_change_cp_mode_workfunc(struct work_struct *work)
 	info->changing_cp_mode = true;
 	strategy_wireless_fcc_setting(info, true, 6000);
 	info->sw_qc_ichg = 6000;
-	mca_queue_delayed_work(&info->wireless_loop_work, 0);
+	wls_queue(info, &info->wireless_loop_work,
+		  0, BASIC_WLS_MCA_QUEUE);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_WIRELESS,
 				  MCA_EVENT_CP_MODE_CHANGE, 0);
 }
@@ -3706,8 +3803,8 @@ static void strategy_wireless_find_voter_work(struct work_struct *work)
 	ret = strategy_wireless_find_voter(info);
 	if (ret) {
 		mca_log_err("find voter fail\n");
-		schedule_delayed_work(&info->find_voter_work,
-				      msecs_to_jiffies(500));
+		wls_queue(info, &info->find_voter_work,
+			  msecs_to_jiffies(500), BASIC_WLS_SYSTEM_QUEUE);
 	}
 }
 
@@ -3717,12 +3814,17 @@ static void strategy_wireless_update_soc_decimal_work(struct work_struct *work)
 	//	struct strategy_wireless_dev, report_soc_decimal_work.work);
 	int len = 0;
 	int soc_decimal, rate;
+	int ret;
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
 	struct mca_event_notify_data event_data;
 
 	mca_log_info("wireless update soc decimal work\n");
 
-	(void)strategy_class_fg_ops_get_soc_decimal(&soc_decimal, &rate);
+	ret = strategy_class_fg_ops_get_soc_decimal(&soc_decimal, &rate);
+	if (ret < 0) {
+		mca_log_err("Failed to read SOC decimal, ret=%d\n", ret);
+		return;
+	}
 
 	len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 		       "POWER_SUPPLY_SOC_DECIMAL=%d", soc_decimal);
@@ -3745,8 +3847,8 @@ static void strategy_wireless_renegociation_work(struct work_struct *work)
 	strategy_wireless_start_renego(info);
 
 	if (info->proc_data.renegociation_cnt < 3) {
-		schedule_delayed_work(&info->renegociation_work,
-				      msecs_to_jiffies(1500));
+		wls_queue(info, &info->renegociation_work,
+			  msecs_to_jiffies(1500), BASIC_WLS_SYSTEM_QUEUE);
 		++info->proc_data.renegociation_cnt;
 	}
 	mca_log_info("wireless renegociation work\n");
@@ -3762,8 +3864,8 @@ static void strategy_wireless_loop_work(struct work_struct *work)
 	(void)strategy_wireless_get_charging_info(info);
 	(void)strategy_wireless_charge_loop_work(info);
 
-	schedule_delayed_work(&info->wireless_loop_work,
-			      msecs_to_jiffies(10000));
+	wls_queue(info, &info->wireless_loop_work,
+		  msecs_to_jiffies(10000), BASIC_WLS_SYSTEM_QUEUE);
 }
 
 static void strategy_wireless_rx_fastcharge_work(struct work_struct *work)
@@ -3781,8 +3883,8 @@ static void strategy_wireless_rx_fastcharge_work(struct work_struct *work)
 	if (info->proc_data.set_fastcharge_vout_cnt <
 		    FAST_CHARGE_RETRY_MAX_CNT &&
 	    info->proc_data.adapter_type >= ADAPTER_XIAOMI_QC3) {
-		schedule_delayed_work(&info->rx_fastcharge_work,
-				      msecs_to_jiffies(3500));
+		wls_queue(info, &info->rx_fastcharge_work,
+			  msecs_to_jiffies(3500), BASIC_WLS_SYSTEM_QUEUE);
 		++info->proc_data.set_fastcharge_vout_cnt;
 	} else if (info->proc_data.set_fastcharge_vout_cnt >=
 		   FAST_CHARGE_RETRY_MAX_CNT) {
@@ -3879,7 +3981,8 @@ static void strategy_wireless_rx_alarm_work(struct work_struct *work)
 				info, true, (current_fcc_val - 500));
 	}
 
-	schedule_delayed_work(&info->rx_alarm_work, msecs_to_jiffies(4000));
+	wls_queue(info, &info->rx_alarm_work,
+		  msecs_to_jiffies(4000), BASIC_WLS_SYSTEM_QUEUE);
 }
 
 static void strategy_wireless_max_power_control_work(struct work_struct *work)
@@ -3939,8 +4042,8 @@ static void strategy_wireless_set_vdd_flag_work(struct work_struct *work)
 		MAIN_BUCK_CHARGER, info->proc_data.boost_wireless_vdd);
 	if (ret) {
 		mca_log_err("set wireless vdd boost fail, retry\n");
-		schedule_delayed_work(&info->set_vdd_flag_work,
-				      msecs_to_jiffies(500));
+		wls_queue(info, &info->set_vdd_flag_work,
+			  msecs_to_jiffies(500), BASIC_WLS_SYSTEM_QUEUE);
 	}
 }
 
@@ -4008,7 +4111,8 @@ static int strategy_wireless_process_trans(struct strategy_wireless_dev *info)
 {
 	struct trans_data_lis_node *cur_node, *temp_node;
 
-	while (!list_empty(&info->header) && !info->mutex_lock_sts) {
+	while (!READ_ONCE(info->stopping) &&
+	       !list_empty(&info->header) && !info->mutex_lock_sts) {
 		spin_lock(&info->list_lock);
 		list_for_each_entry_safe(cur_node, temp_node, &info->header,
 					 lnode) {
@@ -4039,16 +4143,18 @@ static void strategy_wireless_trans_data_work(struct work_struct *work)
 	struct strategy_wireless_dev *info = container_of(
 		work, struct strategy_wireless_dev, trans_data_work.work);
 
-	while (info->online)
+	while (!READ_ONCE(info->stopping) && info->online)
 		wait_event_interruptible(
 			info->wait_que,
-			(strategy_wireless_process_trans(info)));
+			READ_ONCE(info->stopping) ||
+			strategy_wireless_process_trans(info));
 }
 
 static int strategy_wireless_parse_cmd_type_para(
-	struct device_node *node, const char *name,
+	struct device *dev, const char *name,
 	struct adapter_cmd_type_info *cmd_type_info)
 {
+	struct device_node *node = dev->of_node;
 	int array_len, i, j, len_temp;
 	int idata[ADAPTER_MAX * ADAPTER_CMD_TYPE_SETTING_MAX] = { 0 };
 
@@ -4065,8 +4171,11 @@ static int strategy_wireless_parse_cmd_type_para(
 	}
 
 	len_temp = array_len / ADAPTER_CMD_TYPE_SETTING_MAX;
-	cmd_type_info->cmd_fx = kcalloc(
-		len_temp, sizeof(struct adapter_cmd_type_fx), GFP_KERNEL);
+	cmd_type_info->cmd_fx = devm_kcalloc(dev, len_temp,
+					   sizeof(*cmd_type_info->cmd_fx), GFP_KERNEL);
+	if (!cmd_type_info->cmd_fx)
+		return -ENOMEM;
+	cmd_type_info->num_adapters = len_temp;
 
 	for (i = 0; i < len_temp; i++) {
 		j = ADAPTER_CMD_TYPE_SETTING_MAX * i;
@@ -4112,7 +4221,7 @@ static int strategy_wireless_parse_adapter_cmd_type_info(
 			break;
 		case ADAPTER_CMD_TYPE_FX_PARA:
 			if (strategy_wireless_parse_cmd_type_para(
-				    node, tmp_string,
+				    info->dev, tmp_string,
 				    &info->cmd_type_info[row]))
 				return -1;
 			break;
@@ -4772,6 +4881,8 @@ static int strategy_wireless_init_voter(struct strategy_wireless_dev *info)
 	info->force_vout_6v_voter = mca_create_votable(
 		"wireless_force_vout_6v", MCA_VOTE_OR,
 		strategy_wireless_force_set_vout_6v, 0, info);
+	if (IS_ERR(info->force_vout_6v_voter))
+		return PTR_ERR(info->force_vout_6v_voter);
 	return 0;
 }
 
@@ -4844,101 +4955,183 @@ static struct mca_smartchg_if_ops g_basic_smartchg_if_ops = {
 	.set_delta_fv = strategy_wireless_smartchg_delta_fv_callback,
 };
 
+static void strategy_wireless_begin_stop(struct strategy_wireless_dev *info)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&info->work_lock, flags);
+	WRITE_ONCE(info->stopping, true);
+	WRITE_ONCE(info->online, 0);
+	WRITE_ONCE(info->wl_irq_running, false);
+	spin_unlock_irqrestore(&info->work_lock, flags);
+	wake_up_all(&info->wait_que);
+}
+
+static void strategy_wireless_cancel_work(struct strategy_wireless_dev *info)
+{
+	struct delayed_work *works[] = {
+		&info->trans_data_work,
+		&info->monitor_work,
+		&info->find_voter_work,
+		&info->report_soc_decimal_work,
+		&info->renegociation_work,
+		&info->wireless_loop_work,
+		&info->rx_fastcharge_work,
+		&info->wls_drawload_work,
+		&info->rx_alarm_work,
+		&info->max_power_control_work,
+		&info->wls_fw_state_work,
+		&info->set_vdd_flag_work,
+		&info->soc_limit_stepper_work,
+		&info->update_wireless_thermal_work,
+		&info->mutex_unlock_work,
+		&info->sw_cv_work,
+		&info->process_irq_work,
+		&info->base_flip_sw_cv_work,
+		&info->get_adapter_work,
+		&info->change_cp_mode_work,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(works); i++)
+		cancel_delayed_work_sync(works[i]);
+}
+
+static void strategy_wireless_cleanup(struct strategy_wireless_dev *info)
+{
+	struct strategy_wireless_irq_node *irq, *irq_tmp;
+	struct trans_data_lis_node *task, *task_tmp;
+
+	strategy_wireless_begin_stop(info);
+	if (rcu_access_pointer(g_basic_wls_info) == info) {
+		rcu_assign_pointer(g_basic_wls_info, NULL);
+		synchronize_srcu(&basic_wls_srcu);
+	}
+	if (info->resources & BASIC_WLS_STRATEGY)
+		mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_BASIC_WIRELESS, info);
+	if (info->resources & BASIC_WLS_CHARGE_IF)
+		mca_charge_if_ops_unregister("wl_buck", info);
+	if (info->resources & BASIC_WLS_SMART_IF)
+		mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_WL_BUCK, info);
+	if (info->resources & BASIC_WLS_SYSFS)
+		strategy_wireless_remove_group(info->dev);
+	mca_detach_votables(info);
+	strategy_wireless_cancel_work(info);
+
+	list_for_each_entry_safe(irq, irq_tmp, &info->irq_header, node) {
+		list_del(&irq->node);
+		kfree(irq);
+	}
+	list_for_each_entry_safe(task, task_tmp, &info->header, lnode) {
+		list_del(&task->lnode);
+		kfree(task);
+	}
+	if (info->batt_psy)
+		power_supply_put(info->batt_psy);
+	if (info->resources & BASIC_WLS_WAKEUP)
+		device_init_wakeup(info->dev, false);
+}
+
 static int basic_wireless_class_probe(struct platform_device *pdev)
 {
-	int ret = 0;
-	static int probe_cnt;
 	struct strategy_wireless_dev *info;
 	int wls_online = 0;
+	int ret;
 
-	mca_log_info("probe start probe_cnt: %d\n", ++probe_cnt);
-
-	if (strategy_class_fg_ops_is_init_ok() <= 0) {
-		mca_log_info("fg is not ready, wait for it\n");
-		return -EPROBE_DEFER;
+	mutex_lock(&basic_wls_probe_lock);
+	if (rcu_access_pointer(g_basic_wls_info)) {
+		ret = -EBUSY;
+		goto out;
 	}
-
+	if (strategy_class_fg_ops_is_init_ok() <= 0) {
+		ret = -EPROBE_DEFER;
+		goto out;
+	}
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
-	if (!info)
-		return -ENOMEM;
-
-	info->batt_psy = power_supply_get_by_name("battery");
-	if (!info->batt_psy)
-		mca_log_err("batt_psy is not ready, wait for it\n");
-
+	if (!info) {
+		ret = -ENOMEM;
+		goto out;
+	}
 	info->dev = &pdev->dev;
 	platform_set_drvdata(pdev, info);
-	device_init_wakeup(info->dev, true);
-	ret = strategy_wireless_parse_dt(info);
-	if (ret) {
-		mca_log_err("parst dts failed\n");
-		return ret;
-	}
-
 	INIT_LIST_HEAD(&info->header);
+	INIT_LIST_HEAD(&info->irq_header);
 	spin_lock_init(&info->list_lock);
+	spin_lock_init(&info->work_lock);
 	init_waitqueue_head(&info->wait_que);
 	strategy_wireless_init_work(info);
 
-	info->wl_irq_running = true;
-	schedule_delayed_work(&info->process_irq_work, 0);
-
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
-					strategy_wireless_process_event,
-					strategy_wireless_get_status, NULL,
-					info);
-
+	info->batt_psy = power_supply_get_by_name("battery");
+	info->resources |= BASIC_WLS_WAKEUP;
+	ret = device_init_wakeup(info->dev, true);
+	if (ret)
+		goto err;
+	ret = strategy_wireless_parse_dt(info);
+	if (ret)
+		goto err;
 	ret = strategy_wireless_init_voter(info);
-	if (ret) {
-		mca_log_err("init voter err\n");
-		return -1;
-	}
-	schedule_delayed_work(&info->find_voter_work, msecs_to_jiffies(0));
+	if (ret)
+		goto err;
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
+					strategy_wireless_process_event,
+					strategy_wireless_get_status, NULL, info);
+	if (ret)
+		goto err;
+	info->resources |= BASIC_WLS_STRATEGY;
 
-	strategy_wireless_create_group(info->dev);
-
-	g_basic_wls_info = info;
 	g_strategy_wireless_if_ops.data = info;
-	(void)mca_charge_if_ops_register(&g_strategy_wireless_if_ops);
+	ret = mca_charge_if_ops_register(&g_strategy_wireless_if_ops);
+	if (ret)
+		goto err;
+	info->resources |= BASIC_WLS_CHARGE_IF;
 	g_basic_smartchg_if_ops.data = info;
-	(void)mca_smartchg_if_ops_register(&g_basic_smartchg_if_ops);
-
-	platform_class_wireless_is_present(WIRELESS_ROLE_MASTER, &wls_online);
-	if (wls_online) {
-		mca_log_err("avoid missing wls_online event in probe\n");
-		mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT,
-				       MCA_EVENT_WIRELESS_CONNECT, NULL);
-	}
+	ret = mca_smartchg_if_ops_register(&g_basic_smartchg_if_ops);
+	if (ret)
+		goto err;
+	info->resources |= BASIC_WLS_SMART_IF;
+	ret = strategy_wireless_create_group(info->dev);
+	if (ret)
+		goto err;
+	info->resources |= BASIC_WLS_SYSFS;
 
 	info->strategy_init_done = 1;
-	mca_log_err("probe End\n");
-
+	rcu_assign_pointer(g_basic_wls_info, info);
+	WRITE_ONCE(info->wl_irq_running, true);
+	wls_queue(info, &info->process_irq_work,
+		  0, BASIC_WLS_SYSTEM_QUEUE);
+	wls_queue(info, &info->find_voter_work,
+		  0, BASIC_WLS_SYSTEM_QUEUE);
+	platform_class_wireless_is_present(WIRELESS_ROLE_MASTER, &wls_online);
+	if (wls_online)
+		mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT,
+				       MCA_EVENT_WIRELESS_CONNECT, NULL);
+	ret = 0;
+	goto out;
+err:
+	strategy_wireless_cleanup(info);
+	platform_set_drvdata(pdev, NULL);
+out:
+	mutex_unlock(&basic_wls_probe_lock);
 	return ret;
-}
-
-static void strategy_wireless_stop_irq_worker(struct strategy_wireless_dev *info)
-{
-	if (!info)
-		return;
-
-	info->wl_irq_running = false;
-	wake_up(&info->wait_que);
-	cancel_delayed_work_sync(&info->process_irq_work);
 }
 
 static int basic_wireless_class_remove(struct platform_device *pdev)
 {
-	struct strategy_wireless_dev *info = platform_get_drvdata(pdev);
-
-	mca_smartchg_if_ops_unregister(MCA_SMARTCHG_IF_CHG_TYPE_WL_BUCK, info);
-	strategy_wireless_stop_irq_worker(info);
-	strategy_wireless_remove_group(&pdev->dev);
+	mutex_lock(&basic_wls_probe_lock);
+	strategy_wireless_cleanup(platform_get_drvdata(pdev));
+	platform_set_drvdata(pdev, NULL);
+	mutex_unlock(&basic_wls_probe_lock);
 	return 0;
 }
 
 static void basic_wireless_class_shutdown(struct platform_device *pdev)
 {
-	strategy_wireless_stop_irq_worker(platform_get_drvdata(pdev));
+	struct strategy_wireless_dev *info = platform_get_drvdata(pdev);
+
+	mutex_lock(&basic_wls_probe_lock);
+	strategy_wireless_begin_stop(info);
+	strategy_wireless_cancel_work(info);
+	mutex_unlock(&basic_wls_probe_lock);
 }
 
 static const struct of_device_id match_table[] = {

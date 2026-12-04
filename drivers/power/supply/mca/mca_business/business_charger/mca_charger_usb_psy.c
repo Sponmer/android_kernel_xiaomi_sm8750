@@ -208,7 +208,7 @@ static int charger_usb_psy_init(struct usb_psy_info *info)
 	usb_cfg.drv_data = info;
 	usb_cfg.of_node = info->dev->of_node;
 	info->usb_psy =
-		devm_power_supply_register(info->dev, &_usb_psy_desc, &usb_cfg);
+		power_supply_register(info->dev, &_usb_psy_desc, &usb_cfg);
 	if (IS_ERR(info->usb_psy)) {
 		mca_log_err("Couldn't register usb power supply\n");
 		return PTR_ERR(info->usb_psy);
@@ -248,4 +248,6 @@ void business_charger_usb_psy_deinit(struct usb_psy_info *info)
 		return;
 
 	power_supply_unregister(info->usb_psy);
+	if (info->batt_psy)
+		power_supply_put(info->batt_psy);
 }

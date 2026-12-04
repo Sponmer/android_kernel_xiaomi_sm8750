@@ -480,8 +480,17 @@ struct nuvolta_1652_chg {
 	//fw_bin
 	unsigned char fw_bin[32768];
 	int fw_bin_length;
+	int fw_bin_received;
+	/* Serialize firmware uploads and downloads. */
+	struct mutex fw_lock;
+	bool ops_registered;
+	bool notifier_registered;
+	bool irq_requested, pg_requested, hall_requested;
+	bool irq_wake, pg_wake, hall_wake, suspend_wake;
 
 	int project_vendor;
+	int raw_project_vendor;
+	bool haotian_vendor_ids;
 	int support_hall;
 	int rx_role;
 	int fw_version_index;

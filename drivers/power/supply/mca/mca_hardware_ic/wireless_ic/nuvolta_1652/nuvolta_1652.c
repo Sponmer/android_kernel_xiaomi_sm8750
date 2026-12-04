@@ -33,7 +33,11 @@
 #include <linux/kthread.h>
 #include <linux/workqueue.h>
 
+#include "../../../mca_platform/mca_wireless_lifecycle.h"
 #include "inc/nuvolta_1652.h"
+#include <hwid.h>
+#include <mca/common/mca_hwid.h>
+#include "inc/haotian_fw_nu1652.h"
 #include "inc/fw_update_nu1652.h"
 #include "inc/fw_update_nu1661.h"
 #include "inc/fw_update_nu1665.h"
@@ -42,6 +46,7 @@
 #include <mca/common/mca_parse_dts.h>
 #include <mca/common/mca_adsp_glink.h>
 #include <mca/platform/platform_wireless_class.h>
+#include "inc/haotian_vendor_ids.h"
 #include <mca/platform/platform_cp_class.h>
 #include <mca/common/mca_sysfs.h>
 #include <mca/strategy/strategy_class.h>
@@ -345,6 +350,11 @@ static int nuvolta_1652_get_fw_version(u8 *check_result, void *data)
 	int ret = 0;
 	u8 read_buf[FW_VERSION_BUF_LENGTH] = { 0 };
 	u8 fw_boot_check = 0, fw_rx_check = 0, fw_tx_check = 0;
+
+	if (!chip->fw_data_ptr || !chip->fw_data_size) {
+		*check_result = 0;
+		return -ENODATA;
+	}
 
 	ret = rx1652_write(chip, RX_CMD_ENABLE_CRC, REG_RX_INT_3);
 	if (ret < 0)
@@ -932,6 +942,11 @@ static int nuvolta_1652_download_fw_from_bin(void *data)
 	u8 confirm_data = 0;
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 
+	guard(mutex)(&chip->fw_lock);
+	if (!chip->fw_bin_length ||
+	    chip->fw_bin_received != chip->fw_bin_length)
+		return -EINVAL;
+
 	mca_log_info("enter download firmware\n");
 	for (i = 0; i < chip->fw_bin_length; ++i)
 		chip->fw_bin[i] = ~(chip->fw_bin[i]);
@@ -945,6 +960,7 @@ static int nuvolta_1652_download_fw_from_bin(void *data)
 	ret = nuvolta_1652_download_fw_data(chip, chip->fw_bin,
 					    chip->fw_bin_length);
 	chip->fw_bin_length = 0;
+	chip->fw_bin_received = 0;
 	return ret;
 }
 
@@ -954,6 +970,9 @@ static int nuvolta_1652_download_fw(void *data)
 	u8 confirm_data = 0;
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 
+	guard(mutex)(&chip->fw_lock);
+	if (!chip->fw_data_ptr || !chip->fw_data_size)
+		return -ENODATA;
 	mca_log_info("download firmware normal\n");
 
 	ret |= nuvolta_1652_get_confirm_data(chip, &confirm_data);
@@ -970,29 +989,36 @@ static int nuvolta_1652_download_fw(void *data)
 //#ifdef CONFIG_SYSFS
 static int nuvolta_1652_set_fw_bin(const char *buf, int count, void *data)
 {
-	static u16 total_length;
-	static u8 serial_number;
-	static u8 fw_area;
+	struct nuvolta_1652_chg *chip = data;
+	char control[24];
+	u16 length;
+	u8 area;
 
-	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
+	if (!buf || count <= 0)
+		return -EINVAL;
 
-	mca_log_info("buf:%s, count:%d\n", buf, count);
-	if (strncmp("length:", buf, 7) == 0) {
-		if (kstrtou16(buf + 7, 10, &total_length))
+	guard(mutex)(&chip->fw_lock);
+	if ((count >= 7 && !memcmp(buf, "length:", 7)) ||
+	    (count >= 5 && !memcmp(buf, "area:", 5))) {
+		if (count >= sizeof(control))
 			return -EINVAL;
-		chip->fw_bin_length = total_length;
-		serial_number = 0;
-		mca_log_info("total_length:%d, serial_number:%d\n",
-			     total_length, serial_number);
-	} else if (strncmp("area:", buf, 5) == 0) {
-		if (kstrtou8(buf + 5, 10, &fw_area))
+		memcpy(control, buf, count);
+		control[count] = '\0';
+		if (count >= 7 && !memcmp(buf, "length:", 7)) {
+			if (kstrtou16(control + 7, 10, &length) ||
+			    !length || length > sizeof(chip->fw_bin))
+				return -EINVAL;
+			chip->fw_bin_length = length;
+			chip->fw_bin_received = 0;
+		} else if (kstrtou8(control + 5, 10, &area)) {
 			return -EINVAL;
-		mca_log_info("area:%d\n", fw_area);
+		}
 	} else {
-		memcpy((chip->fw_bin + serial_number * count), buf, count);
-		serial_number++;
-		mca_log_info("serial_number:%d, count:%d\n", serial_number,
-			     count);
+		if (!chip->fw_bin_length ||
+		    count > chip->fw_bin_length - chip->fw_bin_received)
+			return -EFBIG;
+		memcpy(chip->fw_bin + chip->fw_bin_received, buf, count);
+		chip->fw_bin_received += count;
 	}
 	return count;
 }
@@ -2255,7 +2281,7 @@ static int nuvolta_1652_get_project_vendor(int *project_vendor, void *data)
 {
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 
-	*project_vendor = chip->project_vendor;
+	*project_vendor = chip->raw_project_vendor;
 	mca_log_info("project_vendor is %d\n", *project_vendor);
 
 	return 0;
@@ -2323,6 +2349,11 @@ static int nuvolta_1652_check_firmware_state(bool *update, void *data)
 	int ret = 0;
 	bool status = true;
 	u8 read_buf[128];
+
+	if (!chip->fw_data_ptr || !chip->fw_data_size) {
+		*update = false;
+		return -ENODATA;
+	}
 
 	if (!chip->proc_data.power_good_flag)
 		return -1;
@@ -2930,8 +2961,12 @@ static int nuvolta_1652_parse_params(struct device_node *node, const char *name,
 	}
 
 	idata = kcalloc(len, sizeof(u8), GFP_KERNEL);
-
-	mca_parse_dts_u8_array(node, name, idata, len);
+	if (!idata)
+		return -ENOMEM;
+	if (mca_parse_dts_u8_array(node, name, idata, len)) {
+		kfree(idata);
+		return -EINVAL;
+	}
 	for (i = 0; i < len / 2; i++) {
 		j = 2 * i;
 		params[i].gain = idata[j];
@@ -3120,45 +3155,75 @@ static int nuvolta_1652_parse_fod_params_bpp_plus(struct device_node *node,
 static int nuvolta_1652_parse_fw_fod_data(struct nuvolta_1652_chg *chip)
 {
 	int ret = 0;
-	struct device_node *node =
-		of_find_node_by_name(NULL, "mca_nu1652_fod_data");
+	struct device_node *node;
+
+	if (chip->haotian_vendor_ids && chip->raw_project_vendor == 1 &&
+	    chip->fw_version_index == 1) {
+		chip->fw_data_ptr = haotian_fw_data_1652;
+		chip->fw_data_size = sizeof(haotian_fw_data_1652);
+		goto parse_fod;
+	}
+
+	if (chip->fw_version_index < 0)
+		goto no_image;
 
 	switch (chip->project_vendor) {
 	case WLS_CHIP_VENDOR_FUDA1651:
+		if (chip->fw_version_index >= ARRAY_SIZE(fw_data_1652))
+			goto no_image;
 		chip->fw_data_ptr = fw_data_1652[chip->fw_version_index];
 		chip->fw_data_size =
 			sizeof(fw_data_1652[chip->fw_version_index]);
 		break;
 	case WLS_CHIP_VENDOR_FUDA1665:
+		if (chip->fw_version_index >= ARRAY_SIZE(fw_data_1665))
+			goto no_image;
 		chip->fw_data_ptr = fw_data_1665[chip->fw_version_index];
 		chip->fw_data_size =
 			sizeof(fw_data_1665[chip->fw_version_index]);
 		break;
 	case WLS_CHIP_VENDOR_FUDA1661:
+		if (chip->fw_version_index >= ARRAY_SIZE(fw_data_1661))
+			goto no_image;
 		chip->fw_data_ptr = fw_data_1661[chip->fw_version_index];
 		chip->fw_data_size =
 			sizeof(fw_data_1661[chip->fw_version_index]);
 		break;
 	default:
+		if (chip->fw_version_index >= ARRAY_SIZE(fw_data_1652))
+			goto no_image;
 		chip->fw_data_ptr = fw_data_1652[chip->fw_version_index];
 		chip->fw_data_size =
 			sizeof(fw_data_1652[chip->fw_version_index]);
 		break;
 	}
 
+	goto parse_fod;
+no_image:
+	chip->fw_data_ptr = NULL;
+	chip->fw_data_size = 0;
+	mca_log_info("no built-in firmware for vendor %d index %d; skip built-in update\n",
+		     chip->project_vendor, chip->fw_version_index);
+parse_fod:
+	node = of_find_node_by_name(NULL, "mca_nu1652_fod_data");
 	ret = nuvolta_1652_parse_fod_params(node, chip);
 	ret = nuvolta_1652_parse_fod_params_default(node, chip);
 	ret = nuvolta_1652_parse_fod_params_bpp_plus(node, chip);
+	of_node_put(node);
+	if (ret)
+		mca_log_err("optional FOD data unavailable: %d\n", ret);
 
-	mca_log_info("cur fw_data is:[0]:%02x; [1]:%02x; [2]:%02x\n",
-		     chip->fw_data_ptr[0], chip->fw_data_ptr[1],
-		     chip->fw_data_ptr[2]);
-	return ret;
+	if (chip->fw_data_ptr)
+		mca_log_info("cur fw_data is:[0]:%02x; [1]:%02x; [2]:%02x\n",
+			     chip->fw_data_ptr[0], chip->fw_data_ptr[1],
+			     chip->fw_data_ptr[2]);
+	return 0;
 }
 
 static int nuvolta_1652_parse_dt(struct nuvolta_1652_chg *chip)
 {
 	struct device_node *node = chip->dev->of_node;
+	const struct mca_hwid *hwid = mca_get_hwid_info();
 	int ret = 0;
 
 	if (!node) {
@@ -3166,8 +3231,12 @@ static int nuvolta_1652_parse_dt(struct nuvolta_1652_chg *chip)
 		return -EINVAL;
 	}
 
-	(void)mca_parse_dts_u32(node, "project_vendor", &chip->project_vendor,
-				0);
+	(void)mca_parse_dts_u32(node, "project_vendor", &chip->raw_project_vendor, 0);
+	chip->haotian_vendor_ids = hwid &&
+		hwid->platform_version == HARDWARE_PROJECT_O2;
+	chip->project_vendor = chip->haotian_vendor_ids ?
+		haotian_nuvolta_local_vendor(chip->raw_project_vendor) :
+		chip->raw_project_vendor;
 	(void)mca_parse_dts_u32(node, "support-hall", &chip->support_hall, 0);
 	(void)mca_parse_dts_u32(node, "rx_role", &chip->rx_role, 0);
 	(void)mca_parse_dts_u32(node, "fw_version_index",
@@ -3175,15 +3244,17 @@ static int nuvolta_1652_parse_dt(struct nuvolta_1652_chg *chip)
 
 	mca_log_err(
 		"project_vendor = %d, support-hall = %d, fw_version_index = %d",
-		chip->project_vendor, chip->support_hall,
+		chip->raw_project_vendor, chip->support_hall,
 		chip->fw_version_index);
 
-	nuvolta_1652_parse_fw_fod_data(chip);
+	ret = nuvolta_1652_parse_fw_fod_data(chip);
+	if (ret)
+		return ret;
 
 	chip->nu1652_pinctrl = devm_pinctrl_get(chip->dev);
-	if (IS_ERR_OR_NULL(chip->nu1652_pinctrl)) {
+	if (IS_ERR(chip->nu1652_pinctrl)) {
 		mca_log_err("failed to get nu1652_pinctrl\n");
-		return -1;
+		return PTR_ERR(chip->nu1652_pinctrl);
 	}
 
 	chip->pinctrl_stat =
@@ -3218,23 +3289,17 @@ static int nuvolta_1652_parse_dt(struct nuvolta_1652_chg *chip)
 	chip->enable_gpio = of_get_named_gpio(node, "sleep-rx-gpio", 0);
 	if ((!gpio_is_valid(chip->enable_gpio))) {
 		mca_log_err("fail_enable_gpio %d\n", chip->enable_gpio);
-		return -EINVAL;
+		return chip->enable_gpio;
 	}
-	ret = gpio_request(chip->enable_gpio, "rx-enable-gpio");
+	ret = devm_gpio_request_one(chip->dev, chip->enable_gpio,
+				    GPIOF_OUT_INIT_LOW, "rx-enable-gpio");
 	if (ret)
-		mca_log_err("request enable gpio [%d] fail\n",
-			    chip->enable_gpio);
-	else {
-		ret = gpio_direction_output(chip->enable_gpio, 0);
-		if (ret)
-			mca_log_err("set direction for enable gpio [%d] fail\n",
-				    chip->enable_gpio);
-	}
+		return ret;
 
 	chip->irq_gpio = of_get_named_gpio(node, "rx-int", 0);
 	if (!gpio_is_valid(chip->irq_gpio)) {
 		mca_log_err("fail_irq_gpio %d\n", chip->irq_gpio);
-		return -EINVAL;
+		return chip->irq_gpio;
 	}
 
 	if (chip->support_hall) {
@@ -3249,7 +3314,7 @@ static int nuvolta_1652_parse_dt(struct nuvolta_1652_chg *chip)
 	chip->power_good_gpio = of_get_named_gpio(node, "pwr-det-int", 0);
 	if (!gpio_is_valid(chip->power_good_gpio)) {
 		mca_log_err("fail_power_good_gpio %d\n", chip->power_good_gpio);
-		return -EINVAL;
+		return chip->power_good_gpio;
 	}
 
 	return 0;
@@ -3257,53 +3322,48 @@ static int nuvolta_1652_parse_dt(struct nuvolta_1652_chg *chip)
 
 static int nuvolta_rx1652_gpio_init(struct nuvolta_1652_chg *chip)
 {
-	int ret = 0;
-
-	if (gpio_is_valid(chip->irq_gpio)) {
-		chip->irq = gpio_to_irq(chip->irq_gpio);
-		if (chip->irq < 0) {
-			mca_log_err("gpio_to_irq Fail!\n");
-			goto fail_irq_gpio;
-		}
-	} else {
-		mca_log_err("irq gpio not provided\n");
-		goto fail_irq_gpio;
-	}
-
-	if (gpio_is_valid(chip->power_good_gpio)) {
-		chip->power_good_irq = gpio_to_irq(chip->power_good_gpio);
-		if (chip->power_good_irq < 0) {
-			mca_log_err("gpio_to_power_good Fail!\n");
-			goto fail_power_good_gpio;
-		}
-	} else {
-		mca_log_err("power good gpio not provided\n");
-		goto fail_power_good_gpio;
-	}
-
+	chip->irq = gpio_to_irq(chip->irq_gpio);
+	if (chip->irq <= 0)
+		return chip->irq ?: -EINVAL;
+	chip->power_good_irq = gpio_to_irq(chip->power_good_gpio);
+	if (chip->power_good_irq <= 0)
+		return chip->power_good_irq ?: -EINVAL;
 	if (chip->support_hall) {
-		if (gpio_is_valid(chip->hall_int_gpio)) {
-			chip->hall_int_irq = gpio_to_irq(chip->hall_int_gpio);
-			if (chip->hall_int_irq < 0) {
-				mca_log_err("gpio_to_hall_int Fail!\n");
-				goto fail_hall_int_gpio;
-			}
-		} else {
-			mca_log_err("hall int gpio not provided\n");
-			goto fail_hall_int_gpio;
-		}
+		chip->hall_int_irq = gpio_to_irq(chip->hall_int_gpio);
+		if (chip->hall_int_irq <= 0)
+			return chip->hall_int_irq ?: -EINVAL;
 	}
+	return 0;
+}
 
-	return ret;
-
-fail_hall_int_gpio:
-	gpio_free(chip->hall_int_gpio);
-fail_power_good_gpio:
-	gpio_free(chip->power_good_gpio);
-fail_irq_gpio:
-	gpio_free(chip->irq_gpio);
-
-	return ret;
+static void nuvolta_1652_cleanup(struct nuvolta_1652_chg *chip)
+{
+	if (chip->ops_registered)
+		platform_class_wireless_unregister_ops(chip->rx_role, chip);
+	if (chip->notifier_registered)
+		unregister_reboot_notifier(&chip->shutdown_notifier);
+	if (chip->irq_wake)
+		disable_irq_wake(chip->irq);
+	if (chip->pg_wake)
+		disable_irq_wake(chip->power_good_irq);
+	if (chip->hall_wake)
+		disable_irq_wake(chip->hall_int_irq);
+	if (chip->irq_requested)
+		devm_free_irq(chip->dev, chip->irq, chip);
+	if (chip->pg_requested)
+		devm_free_irq(chip->dev, chip->power_good_irq, chip);
+	if (chip->hall_requested)
+		devm_free_irq(chip->dev, chip->hall_int_irq, chip);
+	cancel_delayed_work_sync(&chip->interrupt_work);
+	cancel_delayed_work_sync(&chip->pg_detect_work);
+	cancel_delayed_work_sync(&chip->init_detect_work);
+	cancel_delayed_work_sync(&chip->hall_interrupt_work);
+	device_init_wakeup(chip->dev, false);
+	mutex_destroy(&chip->fw_lock);
+	mutex_destroy(&chip->i2c_lock);
+	mutex_destroy(&chip->wireless_chg_int_lock);
+	mutex_destroy(&chip->data_transfer_lock);
+	i2c_set_clientdata(chip->client, NULL);
 }
 
 static int nuvolta_1652_shutdown_cb(struct notifier_block *nb,
@@ -3355,15 +3415,12 @@ static int nuvolta_1652_probe(struct i2c_client *client,
 	chip->client = client;
 	chip->dev = &client->dev;
 
-	device_init_wakeup(&client->dev, TRUE);
 	i2c_set_clientdata(client, chip);
 
+	mutex_init(&chip->fw_lock);
 	mutex_init(&chip->i2c_lock);
 	mutex_init(&chip->wireless_chg_int_lock);
 	mutex_init(&chip->data_transfer_lock);
-
-	nuvolta_1652_parse_dt(chip);
-	nuvolta_rx1652_gpio_init(chip);
 
 	INIT_DELAYED_WORK(&chip->interrupt_work, nuvolta_1652_interrupt_work);
 	INIT_DELAYED_WORK(&chip->pg_detect_work, nuvolta_1652_pg_det_work);
@@ -3372,9 +3429,22 @@ static int nuvolta_1652_probe(struct i2c_client *client,
 	INIT_DELAYED_WORK(&chip->hall_interrupt_work,
 			  nuvolta_1652_hall_interrupt_work);
 
+	ret = nuvolta_1652_parse_dt(chip);
+	if (ret)
+		goto err_dev;
+	ret = nuvolta_rx1652_gpio_init(chip);
+	if (ret)
+		goto err_dev;
+	ret = device_init_wakeup(chip->dev, true);
+	if (ret)
+		goto err_dev;
+
 	chip->shutdown_notifier.notifier_call = nuvolta_1652_shutdown_cb;
 	chip->shutdown_notifier.priority = 255;
-	register_reboot_notifier(&chip->shutdown_notifier);
+	ret = register_reboot_notifier(&chip->shutdown_notifier);
+	if (ret)
+		goto err_dev;
+	chip->notifier_registered = true;
 
 	if (chip->irq) {
 		ret = devm_request_threaded_irq(
@@ -3386,7 +3456,10 @@ static int nuvolta_1652_probe(struct i2c_client *client,
 			mca_log_err("Failed irq = %d ret = %d\n", chip->irq,
 				    ret);
 	}
-	enable_irq_wake(chip->irq);
+	if (ret)
+		goto err_dev;
+	chip->irq_requested = true;
+	chip->irq_wake = !enable_irq_wake(chip->irq);
 
 	if (chip->power_good_irq) {
 		ret = devm_request_threaded_irq(
@@ -3399,7 +3472,10 @@ static int nuvolta_1652_probe(struct i2c_client *client,
 			mca_log_err("Failed irq = %d ret = %d\n",
 				    chip->power_good_irq, ret);
 	}
-	enable_irq_wake(chip->power_good_irq);
+	if (ret)
+		goto err_dev;
+	chip->pg_requested = true;
+	chip->pg_wake = !enable_irq_wake(chip->power_good_irq);
 
 	if (chip->support_hall) {
 		if (chip->hall_int_irq) {
@@ -3413,7 +3489,10 @@ static int nuvolta_1652_probe(struct i2c_client *client,
 				mca_log_err("Failed hall irq = %d ret = %d\n",
 					    chip->hall_int_irq, ret);
 		}
-		enable_irq_wake(chip->hall_int_irq);
+		if (ret)
+			goto err_dev;
+		chip->hall_requested = true;
+		chip->hall_wake = !enable_irq_wake(chip->hall_int_irq);
 	}
 
 	ret = platform_class_wireless_register_ops(chip->rx_role, chip,
@@ -3423,6 +3502,7 @@ static int nuvolta_1652_probe(struct i2c_client *client,
 		goto err_dev;
 	}
 
+	chip->ops_registered = true;
 	schedule_delayed_work(&chip->init_detect_work, msecs_to_jiffies(1000));
 	if (chip->support_hall)
 		schedule_delayed_work(&chip->hall_interrupt_work,
@@ -3433,6 +3513,7 @@ static int nuvolta_1652_probe(struct i2c_client *client,
 	return ret;
 
 err_dev:
+	nuvolta_1652_cleanup(chip);
 	mca_log_err("nuvolta 1652 probe failed\n");
 	return ret;
 }
@@ -3442,7 +3523,16 @@ static int nuvolta_1652_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct nuvolta_1652_chg *chip = i2c_get_clientdata(client);
 
-	return enable_irq_wake(chip->irq);
+	int ret;
+
+	if (chip->irq_wake)
+		return 0;
+	ret = enable_irq_wake(chip->irq);
+	if (!ret) {
+		chip->irq_wake = true;
+		chip->suspend_wake = true;
+	}
+	return ret;
 }
 
 static int nuvolta_1652_resume(struct device *dev)
@@ -3450,25 +3540,21 @@ static int nuvolta_1652_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct nuvolta_1652_chg *chip = i2c_get_clientdata(client);
 
-	return disable_irq_wake(chip->irq);
+	int ret;
+
+	if (!chip->suspend_wake)
+		return 0;
+	ret = disable_irq_wake(chip->irq);
+	if (!ret) {
+		chip->irq_wake = false;
+		chip->suspend_wake = false;
+	}
+	return ret;
 }
 
 static void nuvolta_1652_remove(struct i2c_client *client)
 {
-	struct nuvolta_1652_chg *chip = i2c_get_clientdata(client);
-
-	mutex_destroy(&chip->i2c_lock);
-	mutex_destroy(&chip->wireless_chg_int_lock);
-	mutex_destroy(&chip->data_transfer_lock);
-
-	if (chip->irq_gpio > 0)
-		gpio_free(chip->irq_gpio);
-	if (chip->power_good_gpio > 0)
-		gpio_free(chip->power_good_gpio);
-	if (chip->support_hall) {
-		if (chip->hall_int_gpio > 0)
-			gpio_free(chip->hall_int_gpio);
-	}
+	nuvolta_1652_cleanup(i2c_get_clientdata(client));
 }
 
 static void nuvolta_1652_shutdown(struct i2c_client *client)

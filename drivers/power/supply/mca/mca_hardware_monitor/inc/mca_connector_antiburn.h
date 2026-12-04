@@ -64,6 +64,14 @@ struct connector_antiburn {
 	int support_base_flip;
 	int disable_antiburn;
 
+	/* Serializes work scheduling against teardown. */
+	spinlock_t work_lock;
+	bool stopping;
+	bool sysfs_registered, log_registered;
+	bool thermal_registered, debug_registered;
+	bool adc_err_flag, flag_restore, first_boot_flag;
+	ktime_t last_time;
+	int last_connector_temp[CONNECTOR_PROP_TEMP_MAX];
 	struct delayed_work monitor_work;
 	int support_elaboration_anti_strategy;
 	int not_attached_count;

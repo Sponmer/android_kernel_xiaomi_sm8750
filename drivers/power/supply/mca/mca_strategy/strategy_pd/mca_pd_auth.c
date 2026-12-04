@@ -46,6 +46,8 @@ static struct mca_sysfs_attr_info strategy_pd_auth_sysfs_field_tbl[] = {
 			  current_state),
 	mca_sysfs_attr_ro(strategy_pd_auth_sysfs, 0440, PD_AUTH_ADAPTER_ID,
 			  adapter_id),
+	mca_sysfs_attr_ro(strategy_pd_auth_sysfs, 0440, PD_AUTH_PRODUCT_VDO,
+			  product_vdo),
 	mca_sysfs_attr_ro(strategy_pd_auth_sysfs, 0440, PD_AUTH_ADAPTER_SVID,
 			  adapter_svid),
 	mca_sysfs_attr_rw(strategy_pd_auth_sysfs, 0664, PD_AUTH_VERIFY_PROCESS,
@@ -70,13 +72,15 @@ static const struct attribute_group strategy_pd_auth_sysfs_attr_group = {
 
 static int strategy_pd_auth_get_vdm_cmd(char *buf, int active_port)
 {
-	int i;
+	int i, ret;
 	int cmd;
 	char data[PD_AUTH_UVDM_AUTH_DATA_LEN] = { 0 };
 	char str_buf[PD_AUTH_UVDM_AUTH_STR_LEN] = { 0 };
-	struct usbpd_vdm_data vdm_data;
+	struct usbpd_vdm_data vdm_data = { 0 };
 
-	protocol_class_pd_get_vdm_cmd(active_port, &cmd, &vdm_data);
+	ret = protocol_class_pd_get_vdm_cmd(active_port, &cmd, &vdm_data);
+	if (ret)
+		return ret;
 	switch (cmd) {
 	case USBPD_UVDM_CHARGER_VERSION:
 		return snprintf(buf, PAGE_SIZE, "%d,%x\n", cmd,
@@ -120,9 +124,12 @@ static int strategy_pd_auth_get_vdm_cmd(char *buf, int active_port)
 static int strategy_pd_auth_is_pd_adapter(char *buf, int active_port)
 {
 	struct pd_pdo received_pdos[PROTOCOL_PD_MAX_PDO_NUMS] = { 0 };
+	int ret;
 
-	protocol_class_pd_get_pdos(active_port, received_pdos,
-				   PROTOCOL_PD_MAX_PDO_NUMS);
+	ret = protocol_class_pd_get_pdos(active_port, received_pdos,
+					 PROTOCOL_PD_MAX_PDO_NUMS);
+	if (ret)
+		return ret;
 
 	if (received_pdos[1].max_volt)
 		return snprintf(buf, PAGE_SIZE, "true\n");
@@ -134,9 +141,10 @@ static ssize_t strategy_pd_auth_sysfs_show(struct device *dev,
 					   struct device_attribute *attr,
 					   char *buf)
 {
-	int len;
+	int len, ret;
 	unsigned int adapter_id = 0;
 	unsigned int adapter_svid = 0;
+	unsigned int product_vdo = 0;
 	int verify_process = 0;
 	int verifed = 0;
 	int active_port = protocol_class_pd_get_port_num();
@@ -162,27 +170,42 @@ static ssize_t strategy_pd_auth_sysfs_show(struct device *dev,
 		len = strategy_pd_auth_get_vdm_cmd(buf, active_port);
 		break;
 	case PD_AUTH_CURRENT_STATE:
-		(void)protocol_class_pd_get_current_state(
-			active_port, current_state, PROTOCOL_PD_MAX_STRING_LEN);
+		ret = protocol_class_pd_get_current_state(active_port,
+							  current_state,
+							  PROTOCOL_PD_MAX_STRING_LEN);
+		if (ret)
+			return ret;
 		len = snprintf(buf, PAGE_SIZE, "%s\n", current_state);
 		break;
 	case PD_AUTH_ADAPTER_ID:
-		(void)protocol_class_pd_get_adapter_id(active_port,
-						       &adapter_id);
+		ret = protocol_class_pd_get_adapter_id(active_port, &adapter_id);
+		if (ret)
+			return ret;
 		len = snprintf(buf, PAGE_SIZE, "%08x\n", adapter_id);
 		break;
+	case PD_AUTH_PRODUCT_VDO:
+		ret = protocol_class_pd_get_product_vdo(active_port, &product_vdo);
+		if (ret)
+			return ret;
+		len = sysfs_emit(buf, "%08X\n", product_vdo);
+		break;
 	case PD_AUTH_ADAPTER_SVID:
-		(void)protocol_class_pd_get_adapter_svid(active_port,
-							 &adapter_svid);
+		ret = protocol_class_pd_get_adapter_svid(active_port, &adapter_svid);
+		if (ret)
+			return ret;
 		len = snprintf(buf, PAGE_SIZE, "%04x\n", adapter_svid);
 		break;
 	case PD_AUTH_VERIFY_PROCESS:
-		(void)protocol_class_pd_get_verify_process(active_port,
+		ret = protocol_class_pd_get_verify_process(active_port,
 							   &verify_process);
+		if (ret)
+			return ret;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", verify_process);
 		break;
 	case PD_AUTH_USBPD_VERIFIED:
-		protocol_class_pd_get_pd_verifed(active_port, &verifed);
+		ret = protocol_class_pd_get_pd_verifed(active_port, &verifed);
+		if (ret)
+			return ret;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", verifed);
 		break;
 	case PD_AUTH_CURRENT_PR:
@@ -197,7 +220,9 @@ static ssize_t strategy_pd_auth_sysfs_show(struct device *dev,
 		len = strategy_pd_auth_is_pd_adapter(buf, active_port);
 		break;
 	case PD_AUTH_USBPD_DATA_ROLE:
-		protocol_class_pd_get_data_role(active_port, &role);
+		ret = protocol_class_pd_get_data_role(active_port, &role);
+		if (ret)
+			return ret;
 		if (role == XM_REQUEST_PD_DR_UFP)
 			len = snprintf(buf, PAGE_SIZE, "ufp\n");
 		else if (role == XM_REQUEST_PD_DR_DFP)
@@ -214,13 +239,15 @@ static ssize_t strategy_pd_auth_sysfs_show(struct device *dev,
 }
 
 static int strategy_pd_auth_string2hex(char *str, unsigned char *out,
-				       unsigned int *outlen)
+				       size_t out_size, unsigned int *outlen)
 {
 	char *p = str;
 	char high = 0, low = 0;
 	int tmplen = strlen(p), cnt = 0;
 
-	tmplen = strlen(p);
+	if (DIV_ROUND_UP(tmplen, 2) > out_size)
+		return -E2BIG;
+
 	while (cnt < (tmplen / 2)) {
 		high = ((*p > '9') && ((*p <= 'F') || (*p <= 'f'))) ?
 			       *p - 48 - 7 :
@@ -246,21 +273,22 @@ static int strategy_pd_auth_string2hex(char *str, unsigned char *out,
 static int strategy_pd_auth_set_vdm_cmd(const char *buf, int active_port)
 {
 	int cmd, ret;
-	unsigned char buffer[PROTOCOL_PD_MAX_STRING_LEN];
+	unsigned char buffer[PROTOCOL_PD_MAX_STRING_LEN] = { 0 };
 	unsigned char data[PD_AUTH_VDM_CMD_HEX_DATA_LEN] = { 0 };
 	unsigned int count;
 
-	ret = sscanf(buf, "%d,%s\n", &cmd, buffer);
-	if (!ret)
-		return ret;
+	BUILD_BUG_ON(PROTOCOL_PD_MAX_STRING_LEN != 128);
+	ret = sscanf(buf, "%d,%127s\n", &cmd, buffer);
+	if (ret != 2)
+		return -EINVAL;
 
 	mca_log_info("buf:%s cmd:%d, buffer:%s\n", buf, cmd, buffer);
 
-	strategy_pd_auth_string2hex(buffer, data, &count);
-	(void)protocol_class_pd_request_vdm_cmd(active_port, cmd,
-						(unsigned int *)data, count);
-
-	return 0;
+	ret = strategy_pd_auth_string2hex(buffer, data, sizeof(data), &count);
+	if (ret < 0)
+		return ret;
+	return protocol_class_pd_request_vdm_cmd(active_port, cmd,
+					       (unsigned int *)data, count);
 }
 
 #define XM_ADAPTER_SVID 0x2717
@@ -290,6 +318,7 @@ static ssize_t strategy_pd_auth_sysfs_store(struct device *dev,
 	struct pd_auth_strategy *info = dev_get_drvdata(dev);
 	struct mca_sysfs_attr_info *attr_info;
 	int value = 0;
+	int ret;
 	int active_port = protocol_class_pd_get_port_num();
 
 	if (!info)
@@ -303,17 +332,19 @@ static ssize_t strategy_pd_auth_sysfs_store(struct device *dev,
 
 	switch (attr_info->sysfs_attr_name) {
 	case PD_AUTH_REQUEST_VDM_CMD:
-		if (strategy_pd_auth_set_vdm_cmd(buf, active_port))
-			return -1;
+		ret = strategy_pd_auth_set_vdm_cmd(buf, active_port);
+		if (ret)
+			return ret;
 		break;
 	case PD_AUTH_VERIFY_PROCESS:
 		if (sscanf(buf, "%d\n", &value) != 1) {
 			mca_log_err("verify process value invalid %s\n", buf);
 			return -EINVAL;
 		}
-		(void)protocol_class_pd_set_verify_process(active_port, value);
-		if (info->verify_porcess_end != value)
-			info->verify_porcess_end = value;
+		ret = protocol_class_pd_set_verify_process(active_port, value);
+		if (ret)
+			return ret;
+		info->verify_porcess_end = !value;
 		if (!value) {
 			mca_event_block_notify(
 				MCA_EVENT_TYPE_CHARGE_TYPE,
@@ -327,7 +358,9 @@ static ssize_t strategy_pd_auth_sysfs_store(struct device *dev,
 			return -EINVAL;
 		}
 		mca_log_info("set pd verified %d\n", value);
-		(void)protocol_class_pd_set_pd_verifed(active_port, value);
+		ret = protocol_class_pd_set_pd_verifed(active_port, value);
+		if (ret)
+			return ret;
 		if (value) {
 			info->pd_verified_type = XM_CHARGER_TYPE_PD_VERIFY;
 			mca_event_block_notify(MCA_EVENT_TYPE_CHARGE_TYPE,
@@ -344,9 +377,11 @@ static ssize_t strategy_pd_auth_sysfs_store(struct device *dev,
 			value = XM_REQUEST_PD_DR_DFP;
 		else
 			return -EINVAL;
-		protocol_class_pd_request_vdm_cmd(TYPEC_PORT_0,
-						  USBPD_UVDM_REQUEST_PD_DR,
-						  &value, sizeof(value));
+		ret = protocol_class_pd_request_vdm_cmd(TYPEC_PORT_0,
+							USBPD_UVDM_REQUEST_PD_DR,
+							&value, sizeof(value));
+		if (ret)
+			return ret;
 		break;
 	default:
 		break;

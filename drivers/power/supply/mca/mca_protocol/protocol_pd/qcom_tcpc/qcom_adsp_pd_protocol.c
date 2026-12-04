@@ -16,6 +16,7 @@
 #define MCA_LOG_TAG "qcom_adsp_pd"
 #endif
 
+/* OS4.0.3.0 ADSP wire IDs; earlier firmware uses a different PD table. */
 enum adsp_pd_prop {
 	PD_PROP_USB_REAL_TYPE = 0x2000c,
 	PD_PROP_VERIFY_PROCESS = 0x21002,
@@ -27,37 +28,38 @@ enum adsp_pd_prop {
 	PD_PROP_VDM_VERIFIED = 0x21008,
 	PD_PROP_VDM_REMOVE_COMP = 0x21009,
 	PD_PROP_VDM_REVERSE_AUTH = 0x2100a,
-	PD_PROP_VDM_NAK = 0x2100b,
-	PD_PROP_DATA_ROLE = 0x2100c,
-	PD_PROP_CURRENT_STATE = 0x2100d,
-	PD_PROP_ADAPTER_ID = 0x2100e,
-	PD_PROP_ADAPTER_SVID = 0x2100f,
-	PD_PROP_PD_VERIFIED = 0x21010,
-	PD_PROP_PDOS = 0x21011,
-	PD_PROP_VDM_STATE = 0x21012,
-	PD_PROP_PPS_MAX_CUR = 0x21013,
-	PD_PROP_PPS_APDO_MAX = 0x21014,
-	PD_PROP_TYPEC_MODE = 0x21015,
-	PD_PROP_TYPEC_CC_ORIENT = 0x21016,
-	PD_PROP_SELECT_PPS_PDO = 0x21017,
-	PD_PROP_FIXED_PD_VOLT = 0x21018,
-	PD_PROP_PPS_STATUS = 0x21019,
-	PD_PROP_PPS_MAX_POWER = 0x2101b,
-	PD_PROP_HAS_DP = 0x2101e,
-	PD_PROP_CID_STATUS = 0x2101f,
-	PD_PROP_OTG_PLUGIN = 0x21020,
-	PD_PROP_CC_TOGGLE = 0x21021,
-	PD_PROP_SNK_SRC_MODE = 0x21022,
-	PD_PROP_CC_STATUS = 0x21023,
-	PD_PROP_CC_SHORT_VBUS = 0x21024,
-	PD_PROP_PPS_PTF = 0x21025,
-	PD_PROP_SUSPEND_SUPPORT = 0x21026,
-	PD_PROP_ZIMI_CYPRESS = 0x21027,
-	PD_PROP_GEAR_SHIFT = 0x21028,
+	PD_PROP_SUPPORT_KEEP_PDO = 0x2100b,
+	PD_PROP_RESET_VSAFE0V = 0x2100c,
+	PD_PROP_DATA_ROLE = 0x2100d,
+	PD_PROP_CURRENT_STATE = 0x2100e,
+	PD_PROP_ADAPTER_ID = 0x2100f,
+	PD_PROP_USB_VENDOR_ID = 0x21010,
+	PD_PROP_PRODUCT_VDO = 0x21011,
+	PD_PROP_ADAPTER_SVID = 0x21012,
+	PD_PROP_PD_VERIFIED = 0x21013,
+	PD_PROP_PDOS = 0x21014,
+	PD_PROP_VDM_STATE = 0x21015,
+	PD_PROP_PPS_MAX_CUR = 0x21016,
+	PD_PROP_PPS_APDO_MAX = 0x21017,
+	PD_PROP_TYPEC_MODE = 0x21018,
+	PD_PROP_TYPEC_CC_ORIENT = 0x21019,
+	PD_PROP_SELECT_PPS_PDO = 0x2101a,
+	PD_PROP_FIXED_PD_VOLT = 0x2101b,
+	PD_PROP_PPS_STATUS = 0x2101c,
+	PD_PROP_PPS_MAX_POWER = 0x2101e,
+	PD_PROP_HAS_DP = 0x21021,
+	PD_PROP_CID_STATUS = 0x21022,
+	PD_PROP_OTG_PLUGIN = 0x21023,
+	PD_PROP_CC_TOGGLE = 0x21024,
+	PD_PROP_SNK_SRC_MODE = 0x21025,
+	PD_PROP_CC_STATUS = 0x21026,
+	PD_PROP_CC_SHORT_VBUS = 0x21027,
+	PD_PROP_PPS_PTF = 0x21028,
+	PD_PROP_SUSPEND_SUPPORT = 0x21029,
+	PD_PROP_ZIMI_CYPRESS = 0x2102a,
+	PD_PROP_GEAR_SHIFT = 0x2102b,
 };
 
-#define ADSP_VDM_REQ_INIT 200
-#define ADSP_VDM_REQ_NAK 0xff
 #define ADSP_GLINK_DOWN_CODE 0x2e
 #define ADSP_REAL_TYPE_PD 0x0b
 #define ADSP_PD_TYPE_PD 0x0b
@@ -70,13 +72,29 @@ struct adsp_pd_protocol {
 	struct notifier_block event_nb;
 	struct notifier_block abnormal_nb;
 	int verify_process;
+	int support_keep_pdo;
 };
+
+/* GLINK returns firmware status codes as well as negative transport errors. */
+static int adsp_pd_read_prop(int prop, void *value, size_t size)
+{
+	int ret = mca_adsp_glink_read_prop(prop, value, size);
+
+	return ret > 0 ? -EIO : ret;
+}
+
+static int adsp_pd_write_prop(int prop, void *value, size_t size)
+{
+	int ret = mca_adsp_glink_write_prop(prop, value, size);
+
+	return ret > 0 ? -EIO : ret;
+}
 
 static int adsp_pd_protocol_get_pps_max_power(unsigned int *max_power,
 					      void *data)
 {
-	return mca_adsp_glink_write_prop(PD_PROP_PPS_MAX_POWER, max_power,
-					 sizeof(*max_power));
+	return adsp_pd_write_prop(PD_PROP_PPS_MAX_POWER, max_power,
+				  sizeof(*max_power));
 }
 
 static int adsp_pd_protocol_select_pps_pdo(int volt, int curr, void *data)
@@ -85,14 +103,14 @@ static int adsp_pd_protocol_select_pps_pdo(int volt, int curr, void *data)
 
 	mca_log_info("vbus_mv: %d, ibus_ma: %d\n", volt, curr);
 	val = (curr / 50) | ((volt / 20) << 16);
-	return mca_adsp_glink_write_prop(PD_PROP_SELECT_PPS_PDO, &val,
-					 sizeof(val));
+	return adsp_pd_write_prop(PD_PROP_SELECT_PPS_PDO, &val,
+				  sizeof(val));
 }
 
 static int adsp_pd_protocol_get_pps_ptf(int *pps_ptf, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_PPS_PTF, pps_ptf,
-					sizeof(*pps_ptf));
+	return adsp_pd_read_prop(PD_PROP_PPS_PTF, pps_ptf,
+				 sizeof(*pps_ptf));
 }
 
 static int adsp_pd_protocol_set_fixed_pd_volt(int volt, void *data)
@@ -105,21 +123,21 @@ static int adsp_pd_protocol_set_fixed_pd_volt(int volt, void *data)
 		mca_log_err("pd verify processing, won't set fixed pd volt\n");
 		return 0;
 	}
-	return mca_adsp_glink_write_prop(PD_PROP_FIXED_PD_VOLT, &val,
-					 sizeof(val));
+	return adsp_pd_write_prop(PD_PROP_FIXED_PD_VOLT, &val,
+				  sizeof(val));
 }
 
 static int adsp_pd_protocol_set_gear_shift(int gear_shift, void *data)
 {
 	int val = gear_shift;
 
-	return mca_adsp_glink_write_prop(PD_PROP_GEAR_SHIFT, &val, sizeof(val));
+	return adsp_pd_write_prop(PD_PROP_GEAR_SHIFT, &val, sizeof(val));
 }
 
 static int adsp_pd_protocol_get_pps_max_cur(unsigned int *curr, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_PPS_MAX_CUR, curr,
-					sizeof(*curr));
+	return adsp_pd_read_prop(PD_PROP_PPS_MAX_CUR, curr,
+				 sizeof(*curr));
 }
 
 static int adsp_pd_protocol_get_pps_status(int *volt, int *curr, void *data)
@@ -127,7 +145,7 @@ static int adsp_pd_protocol_get_pps_status(int *volt, int *curr, void *data)
 	u32 val = 0;
 	int ret;
 
-	ret = mca_adsp_glink_read_prop(PD_PROP_PPS_STATUS, &val, sizeof(val));
+	ret = adsp_pd_read_prop(PD_PROP_PPS_STATUS, &val, sizeof(val));
 	if (ret == 0) {
 		*curr = (val & 0xffff) * 50;
 		*volt = (val >> 16) * 20;
@@ -137,16 +155,19 @@ static int adsp_pd_protocol_get_pps_status(int *volt, int *curr, void *data)
 
 static int adsp_pd_protocol_get_pps_apdo_max(unsigned int *apdo_max, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_PPS_APDO_MAX, apdo_max,
-					sizeof(*apdo_max));
+	return adsp_pd_read_prop(PD_PROP_PPS_APDO_MAX, apdo_max,
+				 sizeof(*apdo_max));
 }
 
 static int adsp_pd_protocol_get_pdos(struct pd_pdo *pdos, int count, void *data)
 {
 	int ret, i;
 
-	ret = mca_adsp_glink_read_prop(PD_PROP_PDOS, pdos,
-				       count * sizeof(struct pd_pdo));
+	if (!pdos || count <= 0 || count > PROTOCOL_PD_MAX_PDO_NUMS)
+		return -EINVAL;
+
+	ret = adsp_pd_read_prop(PD_PROP_PDOS, pdos,
+				count * sizeof(struct pd_pdo));
 	if (count > 0 && ret == 0) {
 		for (i = 0; i < count; i++)
 			mca_log_info(
@@ -186,8 +207,8 @@ static int adsp_pd_protocol_get_pd_type(int *type, void *data)
 	if (!pd)
 		return -1;
 
-	ret = mca_adsp_glink_read_prop(PD_PROP_USB_REAL_TYPE, &real_type,
-				       sizeof(real_type));
+	ret = adsp_pd_read_prop(PD_PROP_USB_REAL_TYPE, &real_type,
+				sizeof(real_type));
 	if (ret == 0) {
 		if (real_type == ADSP_REAL_TYPE_PD)
 			*type = pd->pd_verifed ? ADSP_PD_TYPE_PD_PPS :
@@ -202,28 +223,50 @@ static int adsp_pd_protocol_set_verify_process(int verify_process, void *data)
 {
 	struct adsp_pd_protocol *pd = data;
 	int val = verify_process;
+	int ret;
 
-	pd->verify_process = verify_process;
 	mca_log_err("verify_process: %d\n", verify_process);
-	return mca_adsp_glink_write_prop(PD_PROP_VERIFY_PROCESS, &val,
-					 sizeof(val));
+	ret = adsp_pd_write_prop(PD_PROP_VERIFY_PROCESS, &val, sizeof(val));
+	if (!ret)
+		pd->verify_process = verify_process;
+	return ret;
 }
 
 static int adsp_pd_protocol_get_verify_process(int *verify_process, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_VERIFY_PROCESS, verify_process,
-					sizeof(*verify_process));
+	return adsp_pd_read_prop(PD_PROP_VERIFY_PROCESS, verify_process,
+				 sizeof(*verify_process));
 }
 
 static int adsp_pd_protocol_set_pd_verifed(int pd_verifed, void *data)
 {
 	struct adsp_pd_protocol *pd = data;
 	int val = pd_verifed;
+	int ret;
 
 	mca_log_err("set pd_verifed: %d\n", pd_verifed);
+	pd->support_keep_pdo = 0;
+	ret = adsp_pd_write_prop(PD_PROP_PD_VERIFIED, &val, sizeof(val));
+	if (ret)
+		return ret;
 	pd->pd_verifed = pd_verifed;
-	return mca_adsp_glink_write_prop(PD_PROP_PD_VERIFIED, &val,
-					 sizeof(val));
+
+	ret = adsp_pd_read_prop(PD_PROP_SUPPORT_KEEP_PDO,
+				&pd->support_keep_pdo,
+				sizeof(pd->support_keep_pdo));
+	if (ret)
+		mca_log_err("read keep PDO support failed: %d\n", ret);
+	/* The verification write succeeded; missing optional support stays off. */
+	return 0;
+}
+
+static int adsp_pd_protocol_get_support_keep_pdo(int *support_keep_pdo,
+						 void *data)
+{
+	struct adsp_pd_protocol *pd = data;
+
+	*support_keep_pdo = pd->support_keep_pdo;
+	return 0;
 }
 
 static int adsp_pd_protocol_get_pd_verifed(int *pd_verifed, void *data)
@@ -237,34 +280,48 @@ static int adsp_pd_protocol_get_pd_verifed(int *pd_verifed, void *data)
 
 static int adsp_pd_protocol_get_typec_mode(int *typec_mode, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_TYPEC_MODE, typec_mode,
-					sizeof(*typec_mode));
+	return adsp_pd_read_prop(PD_PROP_TYPEC_MODE, typec_mode,
+				 sizeof(*typec_mode));
 }
 
 static int adsp_pd_protocol_get_typec_cc_orientation(int *cc_orientation,
 						     void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_TYPEC_CC_ORIENT, cc_orientation,
-					sizeof(*cc_orientation));
+	return adsp_pd_read_prop(PD_PROP_TYPEC_CC_ORIENT, cc_orientation,
+				 sizeof(*cc_orientation));
 }
 
 static int adsp_pd_protocol_get_adapter_id(unsigned int *adapter_id, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_ADAPTER_ID, adapter_id,
-					sizeof(*adapter_id));
+	return adsp_pd_read_prop(PD_PROP_ADAPTER_ID, adapter_id,
+				 sizeof(*adapter_id));
 }
 
 static int adsp_pd_protocol_get_adapter_svid(unsigned int *adapter_svid,
 					     void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_ADAPTER_SVID, adapter_svid,
-					sizeof(*adapter_svid));
+	return adsp_pd_read_prop(PD_PROP_ADAPTER_SVID, adapter_svid,
+				 sizeof(*adapter_svid));
+}
+
+static int adsp_pd_protocol_get_usb_vendor_id(unsigned int *vendor_id,
+					      void *data)
+{
+	return adsp_pd_read_prop(PD_PROP_USB_VENDOR_ID, vendor_id,
+				 sizeof(*vendor_id));
+}
+
+static int adsp_pd_protocol_get_product_vdo(unsigned int *product_vdo,
+					    void *data)
+{
+	return adsp_pd_read_prop(PD_PROP_PRODUCT_VDO, product_vdo,
+				 sizeof(*product_vdo));
 }
 
 static int adsp_pd_protocol_get_has_dp(bool *has_dp, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_HAS_DP, has_dp,
-					sizeof(*has_dp));
+	return adsp_pd_read_prop(PD_PROP_HAS_DP, has_dp,
+				 sizeof(*has_dp));
 }
 
 static int adsp_pd_protocol_get_data_role(unsigned char *pr, void *data)
@@ -272,7 +329,7 @@ static int adsp_pd_protocol_get_data_role(unsigned char *pr, void *data)
 	u32 val = 1;
 	int ret;
 
-	ret = mca_adsp_glink_read_prop(PD_PROP_DATA_ROLE, &val, sizeof(val));
+	ret = adsp_pd_read_prop(PD_PROP_DATA_ROLE, &val, sizeof(val));
 	*pr = (unsigned char)val;
 	mca_log_info("get data_role: %d\n", val & 0xff);
 	return ret;
@@ -287,8 +344,8 @@ static int adsp_pd_protocol_get_current_state(char *current_state, int len,
 	if (len < 0x40)
 		return -1;
 
-	ret = mca_adsp_glink_read_prop(PD_PROP_CURRENT_STATE, &state,
-				       sizeof(state));
+	ret = adsp_pd_read_prop(PD_PROP_CURRENT_STATE, &state,
+				sizeof(state));
 	if (ret != 0)
 		return ret;
 
@@ -324,11 +381,10 @@ static int adsp_pd_protocol_request_vdm_cmd(enum uvdm_state cmd,
 {
 	int prop;
 
-	if (!vdm_data)
-		return -1;
+	if (!vdm_data || !data_len)
+		return -EINVAL;
 
-	mca_log_info("data_len=%d, cmd=%d, data=%d\n", data_len, cmd,
-		     *vdm_data);
+	mca_log_info("data_len=%u, cmd=%d\n", data_len, cmd);
 
 	switch (cmd) {
 	case USBPD_UVDM_CHARGER_VERSION:
@@ -341,16 +397,14 @@ static int adsp_pd_protocol_request_vdm_cmd(enum uvdm_state cmd,
 		prop = PD_PROP_VDM_TEMP;
 		break;
 	case USBPD_UVDM_SESSION_SEED:
-		if (data_len < 4) {
-			prop = 0;
-		} else {
-			adsp_pd_vdm_bswap4(vdm_data);
-			prop = PD_PROP_VDM_SESSION_SEED;
-		}
+		if (data_len < 4 * sizeof(*vdm_data))
+			return -EINVAL;
+		adsp_pd_vdm_bswap4(vdm_data);
+		prop = PD_PROP_VDM_SESSION_SEED;
 		break;
 	case USBPD_UVDM_AUTHENTICATION:
-		if (data_len < 4)
-			return -1;
+		if (data_len < 4 * sizeof(*vdm_data))
+			return -EINVAL;
 		adsp_pd_vdm_bswap4(vdm_data);
 		prop = PD_PROP_VDM_AUTH;
 		break;
@@ -361,16 +415,19 @@ static int adsp_pd_protocol_request_vdm_cmd(enum uvdm_state cmd,
 		prop = PD_PROP_VDM_REMOVE_COMP;
 		break;
 	case USBPD_UVDM_REVERSE_AUTHEN:
-		if (data_len < 4)
-			return -1;
+		if (data_len < 4 * sizeof(*vdm_data))
+			return -EINVAL;
 		adsp_pd_vdm_bswap4(vdm_data);
 		prop = PD_PROP_VDM_REVERSE_AUTH;
 		break;
+	case USBPD_UVDM_SUPPORT_KEEP_PDO:
+		prop = PD_PROP_SUPPORT_KEEP_PDO;
+		break;
 	default:
-		if (cmd == ADSP_VDM_REQ_INIT)
+		if (cmd == USBPD_UVDM_REQUEST_PD_DR)
 			prop = PD_PROP_DATA_ROLE;
-		else if (cmd == ADSP_VDM_REQ_NAK)
-			prop = PD_PROP_VDM_NAK;
+		else if (cmd == USBPD_UVDM_RESET_VSAFE0V)
+			prop = PD_PROP_RESET_VSAFE0V;
 		else {
 			pr_info("cmd:%d is not support\n", cmd);
 			return -EINVAL;
@@ -378,7 +435,7 @@ static int adsp_pd_protocol_request_vdm_cmd(enum uvdm_state cmd,
 		break;
 	}
 
-	return mca_adsp_glink_write_prop(prop, vdm_data, data_len);
+	return adsp_pd_write_prop(prop, vdm_data, data_len);
 }
 
 static int adsp_pd_protocol_get_vdm_cmd(int *cmd,
@@ -390,7 +447,7 @@ static int adsp_pd_protocol_get_vdm_cmd(int *cmd,
 	if (!vdm_data)
 		return -1;
 
-	ret = mca_adsp_glink_read_prop(PD_PROP_VDM_STATE, cmd, sizeof(*cmd));
+	ret = adsp_pd_read_prop(PD_PROP_VDM_STATE, cmd, sizeof(*cmd));
 	if (ret != 0)
 		return ret;
 
@@ -398,22 +455,22 @@ static int adsp_pd_protocol_get_vdm_cmd(int *cmd,
 
 	switch (*cmd) {
 	case USBPD_UVDM_CHARGER_VERSION:
-		return mca_adsp_glink_read_prop(PD_PROP_VDM_VERSION,
-						&vdm_data->ta_version,
-						sizeof(vdm_data->ta_version));
+		return adsp_pd_read_prop(PD_PROP_VDM_VERSION,
+					 &vdm_data->ta_version,
+					 sizeof(vdm_data->ta_version));
 	case USBPD_UVDM_CHARGER_VOLTAGE:
-		return mca_adsp_glink_read_prop(PD_PROP_VDM_VOLTAGE,
-						&vdm_data->ta_voltage,
-						sizeof(vdm_data->ta_voltage));
+		return adsp_pd_read_prop(PD_PROP_VDM_VOLTAGE,
+					 &vdm_data->ta_voltage,
+					 sizeof(vdm_data->ta_voltage));
 	case USBPD_UVDM_CHARGER_TEMP:
-		return mca_adsp_glink_read_prop(PD_PROP_VDM_TEMP,
-						&vdm_data->ta_temp,
-						sizeof(vdm_data->ta_temp));
+		return adsp_pd_read_prop(PD_PROP_VDM_TEMP,
+					 &vdm_data->ta_temp,
+					 sizeof(vdm_data->ta_temp));
 	case USBPD_UVDM_AUTHENTICATION: {
 		u32 buf[4] = { 0 };
 
-		ret = mca_adsp_glink_read_prop(PD_PROP_VDM_AUTH, buf,
-					       sizeof(buf));
+		ret = adsp_pd_read_prop(PD_PROP_VDM_AUTH, buf,
+					sizeof(buf));
 		vdm_data->s_secert[4] = buf[0];
 		vdm_data->s_secert[5] = buf[1];
 		vdm_data->s_secert[6] = buf[2];
@@ -430,14 +487,14 @@ static int adsp_pd_protocol_get_vdm_cmd(int *cmd,
 
 static int adsp_pd_protocol_get_cid_status(bool *status, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_CID_STATUS, status,
-					sizeof(*status));
+	return adsp_pd_read_prop(PD_PROP_CID_STATUS, status,
+				 sizeof(*status));
 }
 
 static int adsp_pd_protocol_get_otg_plugin_status(bool *status, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_OTG_PLUGIN, status,
-					sizeof(*status));
+	return adsp_pd_read_prop(PD_PROP_OTG_PLUGIN, status,
+				 sizeof(*status));
 }
 
 static int adsp_protocol_set_cc_toggle(bool en, void *data)
@@ -445,45 +502,45 @@ static int adsp_protocol_set_cc_toggle(bool en, void *data)
 	u8 val = en;
 
 	mca_log_info("set cc toggle: 0x%2x\n", en & 1);
-	return mca_adsp_glink_write_prop(PD_PROP_CC_TOGGLE, &val, sizeof(val));
+	return adsp_pd_write_prop(PD_PROP_CC_TOGGLE, &val, sizeof(val));
 }
 
 static int adsp_protocol_get_cc_toggle(bool *en, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_CC_TOGGLE, en, sizeof(*en));
+	return adsp_pd_read_prop(PD_PROP_CC_TOGGLE, en, sizeof(*en));
 }
 
 static int adsp_pd_protocol_get_snk_src_mode(int *snk_src_mode, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_SNK_SRC_MODE, snk_src_mode,
-					sizeof(*snk_src_mode));
+	return adsp_pd_read_prop(PD_PROP_SNK_SRC_MODE, snk_src_mode,
+				 sizeof(*snk_src_mode));
 }
 
 static int adsp_protocol_get_cc_status(bool *status, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_CC_STATUS, status,
-					sizeof(*status));
+	return adsp_pd_read_prop(PD_PROP_CC_STATUS, status,
+				 sizeof(*status));
 }
 
 static int adsp_protocol_get_cc_short_vbus(int *cc_short_vbus, void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_CC_SHORT_VBUS, cc_short_vbus,
-					sizeof(*cc_short_vbus));
+	return adsp_pd_read_prop(PD_PROP_CC_SHORT_VBUS, cc_short_vbus,
+				 sizeof(*cc_short_vbus));
 }
 
 static int adsp_pd_protocol_get_suspend_support_status(bool *pdsuspendsupported,
 						       void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_SUSPEND_SUPPORT,
-					pdsuspendsupported,
-					sizeof(*pdsuspendsupported));
+	return adsp_pd_read_prop(PD_PROP_SUSPEND_SUPPORT,
+				 pdsuspendsupported,
+				 sizeof(*pdsuspendsupported));
 }
 
 static int adsp_pd_protocol_get_zimi_cypress_flag(int *zimi_cypress_flag,
 						  void *data)
 {
-	return mca_adsp_glink_read_prop(PD_PROP_ZIMI_CYPRESS, zimi_cypress_flag,
-					sizeof(*zimi_cypress_flag));
+	return adsp_pd_read_prop(PD_PROP_ZIMI_CYPRESS, zimi_cypress_flag,
+				 sizeof(*zimi_cypress_flag));
 }
 
 static struct protocol_class_pd_ops g_adsp_pd_ops = {
@@ -502,6 +559,8 @@ static struct protocol_class_pd_ops g_adsp_pd_ops = {
 	.protocol_pd_get_typec_cc_orientation =
 		adsp_pd_protocol_get_typec_cc_orientation,
 	.protocol_pd_get_adapter_id = adsp_pd_protocol_get_adapter_id,
+	.protocol_pd_get_usb_vendor_id = adsp_pd_protocol_get_usb_vendor_id,
+	.protocol_pd_get_product_vdo = adsp_pd_protocol_get_product_vdo,
 	.protocol_pd_get_adapter_svid = adsp_pd_protocol_get_adapter_svid,
 	.protocol_pd_request_vdm_cmd = adsp_pd_protocol_request_vdm_cmd,
 	.protocol_pd_get_vdm_cmd = adsp_pd_protocol_get_vdm_cmd,
@@ -525,6 +584,7 @@ static struct protocol_class_pd_ops g_adsp_pd_ops = {
 		adsp_pd_protocol_get_suspend_support_status,
 	.protocol_pd_get_zimi_cypress_flag =
 		adsp_pd_protocol_get_zimi_cypress_flag,
+	.protocol_pd_get_support_keep_pdo = adsp_pd_protocol_get_support_keep_pdo,
 };
 
 static int adsp_pd_protocol_event_cb(struct notifier_block *nb,
@@ -538,6 +598,7 @@ static int adsp_pd_protocol_event_cb(struct notifier_block *nb,
 
 	pd->pd_verifed = 0;
 	pd->verify_process = 0;
+	pd->support_keep_pdo = 0;
 	return 0;
 }
 
@@ -547,8 +608,10 @@ static int adsp_pd_protocol_abnormal_cb(struct notifier_block *nb,
 	struct adsp_pd_protocol *pd =
 		container_of(nb, struct adsp_pd_protocol, abnormal_nb);
 
-	if (action == ADSP_GLINK_DOWN_CODE)
+	if (action == ADSP_GLINK_DOWN_CODE) {
 		pd->pd_verifed = 0;
+		pd->support_keep_pdo = 0;
+	}
 	return 0;
 }
 

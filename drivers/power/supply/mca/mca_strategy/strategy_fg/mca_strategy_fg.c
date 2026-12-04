@@ -50,8 +50,10 @@
 #include <linux/types.h>
 #include <linux/ktime.h>
 #include <linux/jiffies.h>
+#include <linux/mutex.h>
 #include <linux/timekeeping.h>
 #include "inc/strategy_fg.h"
+#include "inc/mca_strategy_fg_lifecycle.h"
 #include "inc/mca_soc_smooth.h"
 #include "inc/xm_battery_auth.h"
 #include <mca/common/mca_hwid.h>
@@ -141,6 +143,102 @@ static void strategy_fg_set_fake_temp(struct strategy_fg *info, int val);
 static ssize_t strategy_fg_sysfs_show(struct device *dev,
 					   struct device_attribute *attr,
 					   char *buf);
+static int strategy_fg_load_batt_emerg(struct strategy_fg *fg)
+{
+	u8 serial[CHARGER_PARTITION_BATT_SN_LENGTH + 1] = { 0 };
+	int ret;
+
+	ret = charger_partition_read_batt_emerg_sn(serial);
+	if (ret)
+		return ret;
+	memcpy(fg->batt_emerg_sn, serial, sizeof(serial));
+	fg->batt_emerg_load_pending = false;
+	fg->batt_emerg_update = true;
+	return 0;
+}
+
+static int mca_strategy_check_batt_emerg(struct strategy_fg *fg)
+{
+	u8 serial[CHARGER_PARTITION_BATT_SN_LENGTH + 1] = { 0 };
+	int vlim = 0, ilim = 0;
+	int event = 0, status = 0;
+	int ret = 0;
+
+	mutex_lock(&fg->batt_emerg_lock);
+	if (fg->batt_emerg_load_pending) {
+		ret = strategy_fg_load_batt_emerg(fg);
+		if (ret)
+			goto unlock;
+	}
+	if (!fg->batt_emerg_update)
+		goto unlock;
+	ret = platform_fg_ops_get_batt_sn(FG_IC_MASTER, serial);
+	if (ret)
+		goto unlock;
+	if (strnlen((const char *)fg->batt_emerg_sn, sizeof(fg->batt_emerg_sn)) !=
+	    CHARGER_PARTITION_BATT_SN_LENGTH ||
+	    strnlen((const char *)serial, sizeof(serial)) != CHARGER_PARTITION_BATT_SN_LENGTH)
+		goto done;
+	if (memcmp(serial, fg->batt_emerg_sn, CHARGER_PARTITION_BATT_SN_LENGTH)) {
+		ret = charger_partition_write_batt_safe_vlim(0);
+		if (ret)
+			goto unlock;
+		ret = charger_partition_write_batt_safe_ilim(0);
+		if (ret)
+			goto unlock;
+		goto done;
+	}
+	ret = charger_partition_read_batt_safe_vlim(&vlim);
+	if (ret)
+		goto unlock;
+	ret = charger_partition_read_batt_safe_ilim(&ilim);
+	if (ret)
+		goto unlock;
+	if (vlim || ilim) {
+		status = 0;
+		event = MCA_EVENT_BATT_SAFE_LVL;
+	} else {
+		ret = mca_smartchg_set_batt_emerg_soc_limit(60);
+		if (ret)
+			goto unlock;
+		status = 1;
+		event = MCA_EVENT_BATT_EMERG;
+	}
+	fg->batt_emerg_status = status;
+ done:
+	fg->batt_emerg_update = false;
+ unlock:
+	mutex_unlock(&fg->batt_emerg_lock);
+	if (event && !ret)
+		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO, event, &status);
+	return ret;
+}
+
+static int strategy_fg_set_batt_emerg(struct strategy_fg *fg,
+				      const char *buf, size_t count)
+{
+	int ret;
+
+	if (count == CHARGER_PARTITION_BATT_SN_LENGTH + 1 &&
+	    buf[count - 1] == '\n')
+		count--;
+	if (count != CHARGER_PARTITION_BATT_SN_LENGTH ||
+	    memchr(buf, '\0', count))
+		return -EINVAL;
+	mutex_lock(&fg->batt_emerg_lock);
+	ret = charger_partition_write_batt_emerg_sn((const u8 *)buf);
+	if (!ret) {
+		memcpy(fg->batt_emerg_sn, buf, count);
+		fg->batt_emerg_sn[count] = '\0';
+		fg->batt_emerg_load_pending = false;
+		fg->batt_emerg_update = true;
+	}
+	mutex_unlock(&fg->batt_emerg_lock);
+	if (ret)
+		return ret;
+	return mca_strategy_check_batt_emerg(fg);
+}
+
 static ssize_t strategy_fg_sysfs_store(struct device *dev,
 					    struct device_attribute *attr,
 					    const char *buf, size_t count);
@@ -215,9 +313,36 @@ static struct mca_sysfs_attr_info strategy_fg_sysfs_field_tbl[] = {
 			  manufacturing_date),
 	mca_sysfs_attr_rw(strategy_fg_sysfs, 0640, FG_PROP_FIRST_USAGE_DATE,
 			  first_usage_date),
+	mca_sysfs_attr_rw(strategy_fg_sysfs, 0664, FG_PROP_BATT_EMERG,
+			  batt_emerg),
 };
 
 #define FG_AUTH_ATTRS_SIZE ARRAY_SIZE(strategy_fg_sysfs_field_tbl)
+
+enum fg_work_queue {
+	WORK_SYSTEM,
+	WORK_MCA,
+	WORK_MCA_MOD,
+};
+
+static bool fg_queue(struct strategy_fg *fg, struct delayed_work *work,
+		     unsigned long delay, enum fg_work_queue queue)
+{
+	unsigned long flags;
+	bool queued = false;
+
+	spin_lock_irqsave(&fg->work_lock, flags);
+	if (!fg->stopping) {
+		if (queue == WORK_MCA)
+			queued = mca_queue_delayed_work(work, delay);
+		else if (queue == WORK_MCA_MOD)
+			queued = mca_mod_delayed_work(work, delay);
+		else
+			queued = schedule_delayed_work(work, delay);
+	}
+	spin_unlock_irqrestore(&fg->work_lock, flags);
+	return queued;
+}
 
 static struct attribute *strategy_fg_sysfs_attrs[FG_AUTH_ATTRS_SIZE + 1];
 
@@ -248,7 +373,8 @@ static void strategy_fg_set_fake_soc(struct strategy_fg *info, int val)
 		    (val >= 0 && val <= 100)) {
 			info->fake_soc = val;
 			cancel_delayed_work_sync(&info->monitor_work);
-			mca_queue_delayed_work(&info->monitor_work, 0);
+			fg_queue(info, &info->monitor_work,
+				 0, WORK_MCA);
 
 			mca_event_block_notify(MCA_EVENT_TYPE_BATTERY_INFO,
 					       MCA_EVENT_BATTERY_STS_CHANGE,
@@ -267,7 +393,8 @@ static void strategy_fg_set_fake_temp(struct strategy_fg *info, int val)
 			platform_fg_ops_set_temp(FG_IC_SLAVE, val);
 
 		cancel_delayed_work_sync(&info->monitor_work);
-		mca_queue_delayed_work(&info->monitor_work, 0);
+		fg_queue(info, &info->monitor_work,
+			 0, WORK_MCA);
 
 		mca_event_block_notify(MCA_EVENT_TYPE_BATTERY_INFO,
 				       MCA_EVENT_BATTERY_STS_CHANGE, NULL);
@@ -293,6 +420,11 @@ static ssize_t strategy_fg_sysfs_store(struct device *dev,
 		return -1;
 
 	switch (attr_info->sysfs_attr_name) {
+	case FG_PROP_BATT_EMERG:
+		val = strategy_fg_set_batt_emerg(info, buf, count);
+		if (val)
+			return val;
+		break;
 	case FG_PROP_MAIN_AUTH:
 		if (kstrtoint(buf, 10, &val))
 			return -EINVAL;
@@ -346,7 +478,8 @@ static ssize_t strategy_fg_sysfs_store(struct device *dev,
 		if (val != info->update_period) {
 			info->update_period = val;
 			cancel_delayed_work_sync(&info->monitor_work);
-			mca_queue_delayed_work(&info->monitor_work, 0);
+			fg_queue(info, &info->monitor_work,
+				 0, WORK_MCA);
 
 			mca_event_block_notify(MCA_EVENT_TYPE_BATTERY_INFO,
 					       MCA_EVENT_BATTERY_STS_CHANGE,
@@ -402,6 +535,10 @@ static ssize_t strategy_fg_sysfs_show(struct device *dev,
 		return -1;
 
 	switch (attr_info->sysfs_attr_name) {
+	case FG_PROP_BATT_EMERG:
+		count = scnprintf(buf, PAGE_SIZE, "%d\n",
+				  READ_ONCE(info->batt_emerg_status));
+		break;
 	case FG_PROP_MAIN_AUTH:
 		platform_fg_ops_get_authentic(FG_IC_MASTER, &val);
 		count = scnprintf(buf, PAGE_SIZE, "%x\n", val);
@@ -544,6 +681,7 @@ void strategy_fg_record_volt_mean(struct strategy_fg *fg)
 	int sum = 0, cnt_i = 0;
 	static int empty_count;
 	int empty_count_th = DISCHARGING_MAX_EMPTY_COUNT;
+	int report[3];
 	struct timespec64 ts;
 	static int is_zero_speed = 0;
 
@@ -592,6 +730,13 @@ void strategy_fg_record_volt_mean(struct strategy_fg *fg)
 			empty_count++;
 			fg->vbatt_empty =
 				(empty_count > empty_count_th) ? true : false;
+			if (fg->vbatt_empty) {
+				report[0] = fg->batt_voltage_mean;
+				report[1] = fg->batt_current;
+				report[2] = fg->batt_temperature;
+				mca_charge_mievent_report(CHARGE_DFX_VBAT_MEAN_SHUTDOWN,
+							  report, ARRAY_SIZE(report));
+			}
 		} else if (fg->batt_voltage_mean >
 			   (fg->vcutoff_sw + VABTT_EMPTY_HY)) {
 			empty_count = 0;
@@ -1289,11 +1434,11 @@ static int strategy_fg_set_clear_count_data(struct strategy_fg *fg)
 
 	switch (fg->cfg.fg_type) {
 	case MCA_FG_TYPE_SINGLE:
-	case MCA_FG_TYPE_SINGLE_SERIES:
 		platform_fg_ops_set_clear_count_data(FG_IC_MASTER);
 		break;
 	case MCA_FG_TYPE_PARALLEL:
 	case MCA_FG_TYPE_SERIES:
+	case MCA_FG_TYPE_SINGLE_SERIES:
 		break;
 	default:
 		return -1;
@@ -1331,6 +1476,29 @@ enum mievent_socnotfull_ele {
 	MIEVENT_SOCNOTFULL_PARAM_MAX,
 };
 
+static void strategy_fg_soc_not_full_dfx(struct strategy_fg *fg)
+{
+	time64_t elapsed;
+	int param[MIEVENT_SOCNOTFULL_PARAM_MAX];
+
+	if (!fg->charging_done_time)
+		return;
+
+	elapsed = ktime_get_boottime_seconds() - fg->charging_done_time;
+	if (elapsed < 100)
+		return;
+
+	if (fg->batt_rsoc != 100 &&
+	    (fg->batt_ui_soc != 100 || fg->is_eu_model)) {
+		param[MIEVENT_SOCNOTFULL_PARAM_VOLTAGE] = fg->batt_voltage;
+		param[MIEVENT_SOCNOTFULL_PARAM_UISOC] = fg->batt_ui_soc;
+		param[MIEVENT_SOCNOTFULL_PARAM_RSOC] = fg->batt_rsoc;
+		mca_charge_mievent_report(CHARGE_DFX_SOC_NOT_FULL, param,
+					  MIEVENT_SOCNOTFULL_PARAM_MAX);
+	}
+	fg->charging_done_time = 0;
+}
+
 static int mca_strategy_check_sigle_termination(struct strategy_fg *fg)
 {
 	static int count;
@@ -1342,7 +1510,6 @@ static int mca_strategy_check_sigle_termination(struct strategy_fg *fg)
 	int chgr_status = 0;
 	int vbat_for_term = 0;
 	int online = 0;
-	int param[MIEVENT_SOCNOTFULL_PARAM_MAX];
 
 	mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
 				     STRATEGY_STATUS_TYPE_ONLINE, &online);
@@ -1360,8 +1527,8 @@ static int mca_strategy_check_sigle_termination(struct strategy_fg *fg)
 		iterm = mca_get_effective_result(fg->iterm_voter);
 		vterm = mca_get_effective_result(fg->vterm_voter);
 	}
-	soft_iterm = iterm >= 1000 ? (iterm * 110 / 100) : (iterm * 120 / 100);
-	soft_vterm = iterm >= 1000 ? (vterm - 5) : (vterm - 3);
+	soft_iterm = iterm >= 1000 ? (iterm * 110 / 100) : (iterm * 115 / 100);
+	soft_vterm = vterm - fg->cfg.vterm_delta;
 
 	if (!fg->power_present ||
 	    quick_charge_status == MCA_QUICK_CHG_STS_CHARGING ||
@@ -1404,14 +1571,6 @@ static int mca_strategy_check_sigle_termination(struct strategy_fg *fg)
 	} else {
 		fg->near_vterm = false;
 		count = 0;
-	}
-
-	if (fg->charging_done && fg->batt_ui_soc != 100) {
-		param[MIEVENT_SOCNOTFULL_PARAM_VOLTAGE] = fg->batt_voltage;
-		param[MIEVENT_SOCNOTFULL_PARAM_UISOC] = fg->batt_ui_soc;
-		param[MIEVENT_SOCNOTFULL_PARAM_RSOC] = fg->batt_rsoc;
-		mca_charge_mievent_report(CHARGE_DFX_SOC_NOT_FULL, param,
-					  MIEVENT_SOCNOTFULL_PARAM_MAX);
 	}
 
 	return 0;
@@ -1752,6 +1911,15 @@ static void mca_strategy_single_force_fw_report_full(struct strategy_fg *fg)
 	int quick_charge_status = MCA_QUICK_CHG_STS_NO_CHARGING;
 	int online;
 
+	if (fg->cfg.fg_type == MCA_FG_TYPE_SINGLE &&
+	    (!fg->power_present || fg->batt_temperature < 90 ||
+	     (!fg->fast_charge && !fg->support_normal_force_full) ||
+	     fg->batt_cyclecount >= fg->cfg.drop_fv_cycle)) {
+		force_full_count = 0;
+		fg->start_force_full = false;
+		return;
+	}
+
 	mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
 				     STRATEGY_STATUS_TYPE_ONLINE, &online);
 	if (online) {
@@ -1809,9 +1977,8 @@ static void mca_strategy_single_force_fw_report_full(struct strategy_fg *fg)
 				force_full_count = 0;
 				fg->start_force_full = true;
 				mca_log_info("force fw report full");
-				schedule_delayed_work(
-					&fg->force_report_full_work,
-					msecs_to_jiffies(8000));
+				fg_queue(fg, &fg->force_report_full_work,
+					 msecs_to_jiffies(8000), WORK_SYSTEM);
 			}
 		} else {
 			force_full_count = 0;
@@ -2009,8 +2176,8 @@ static void mca_strategy_start_recharging(struct strategy_fg *fg)
 	strategy_class_fg_set_fastcharge(false);
 	mca_vote(fg->en_voter, "term_recharge", false, 0);
 
-	mca_mod_delayed_work(&fg->monitor_work,
-			     msecs_to_jiffies(STRATEGY_FG_WORK_INTERVAL_FAST));
+	fg_queue(fg, &fg->monitor_work,
+		 msecs_to_jiffies(STRATEGY_FG_WORK_INTERVAL_FAST), WORK_MCA_MOD);
 }
 
 #define EU_RECHARGER_SOC 95
@@ -2119,6 +2286,50 @@ reset:
 	now_soc = 0;
 }
 
+static void mca_strategy_check_soc_smooth(struct strategy_fg *fg)
+{
+	time64_t now;
+	int drop_float_volt_done = 0;
+	int elapsed;
+	int iterm;
+
+	if (!fg || !fg->support_new_soc_smooth || fg->is_eu_model ||
+	    fg->batt_cyclecount < fg->cfg.drop_fv_cycle)
+		return;
+
+	now = ktime_get_boottime_seconds();
+	(void)mca_strategy_func_get_status(
+		STRATEGY_FUNC_TYPE_QUICK_CHARGE,
+		STRATEGY_STATUS_TYPE_QC_DROP_FLOAT_VOLT_DONE,
+		&drop_float_volt_done);
+	if (fg->chg_done_cnt >= 2 && fg->batt_ui_soc != 100 &&
+	    !READ_ONCE(fg->allow_new_soc_smooth))
+		WRITE_ONCE(fg->allow_new_soc_smooth, 1);
+
+	if (!fg->power_present || !drop_float_volt_done ||
+	    fg->batt_ui_soc == 100 || fg->check_soc_smooth_flag)
+		return;
+
+	if (!fg->start_pmic_chg_flag) {
+		fg->start_pmic_chg_flag = true;
+		fg->start_pmic_chg_time = ktime_get_boottime_seconds();
+	}
+	elapsed = (int)now - (int)fg->start_pmic_chg_time;
+	if (elapsed <= 29) {
+		if (fg->charging_done) {
+			WRITE_ONCE(fg->allow_new_soc_smooth, 1);
+			fg->need_lossless_recharge = true;
+			fg->check_soc_smooth_flag = true;
+		}
+	} else {
+		iterm = fg->voter_ok ? mca_get_effective_result(fg->iterm_voter) :
+			STRATEGY_FG_DEFAULT_ITERM;
+		if (-fg->batt_current / 1000 < iterm + 2000)
+			WRITE_ONCE(fg->allow_new_soc_smooth, 1);
+		fg->check_soc_smooth_flag = true;
+	}
+}
+
 static int mca_strategy_check_recharge(struct strategy_fg *fg)
 {
 	if (!fg || !fg->power_present || !fg->charging_done || fg->recharging)
@@ -2126,6 +2337,18 @@ static int mca_strategy_check_recharge(struct strategy_fg *fg)
 
 	if (!fg->is_eu_model) {
 		if (fg->batt_raw_soc <= fg->cfg.report_full_raw_soc) {
+			bool low_voltage = false;
+
+			if (fg->new_soc_smooth_active) {
+				int vterm = mca_get_effective_result(fg->vterm_voter);
+
+				low_voltage = fg->batt_voltage < vterm - 50;
+				if (!low_voltage && fg->batt_ui_soc == 100)
+					return 0;
+			}
+			if (!low_voltage && READ_ONCE(fg->allow_new_soc_smooth))
+				return 0;
+
 			mca_strategy_start_recharging(fg);
 			mca_log_err("ok to recharging, raw_soc: %d\n",
 				    fg->batt_raw_soc);
@@ -2233,7 +2456,8 @@ static void mca_strategy_check_fl4p0_status(struct strategy_fg *fg)
 			strategy_class_fg_ops_set_charging_done(true);
 		} else {
 			mca_log_info("continue calibration");
-			schedule_delayed_work(&fg->fl4p0_calibration_work, 0);
+			fg_queue(fg, &fg->fl4p0_calibration_work,
+				 0, WORK_SYSTEM);
 		}
 	}
 }
@@ -2245,7 +2469,6 @@ static int mca_strategy_check_lossless_recharge(struct strategy_fg *fg)
 	ktime_t time_now = ktime_get();
 	ktime_t time_diff = 0;
 	int batt_temp = 0;
-	int vterm = 0;
 
 	if (!fg->charging_done) {
 		last_time = time_now;
@@ -2260,6 +2483,12 @@ static int mca_strategy_check_lossless_recharge(struct strategy_fg *fg)
 		}
 	}
 
+	if (!fg->input_suspend_voter)
+		fg->input_suspend_voter = mca_find_votable("input_suspend");
+	if (fg->input_suspend_voter &&
+	    mca_get_effective_result(fg->input_suspend_voter))
+		return 0;
+
 	time_diff = ktime_to_ms(ktime_sub(time_now, last_time));
 	time_diff /= 1000;
 	mca_log_info("time_now: %lld, last_time: %lld, time_diff: %lld\n",
@@ -2268,17 +2497,19 @@ static int mca_strategy_check_lossless_recharge(struct strategy_fg *fg)
 	(void)strategy_class_fg_ops_get_temperature(&batt_temp);
 	batt_temp /= 10;
 
-	if (fg->charging_done && fg->fast_charge &&
+	if (fg->charging_done &&
+	    (fg->fast_charge || fg->need_lossless_recharge) &&
 	    batt_temp >= fg->cfg.rechg_cfg.temp_low &&
 	    batt_temp <= fg->cfg.rechg_cfg.temp_high &&
 	    time_diff >= fg->cfg.rechg_cfg.rest_time) {
+		fg->need_lossless_recharge = false;
 		fg->lossless_recharge = true;
-		if (fg->cfg.support_base_flip) {
-			vterm = mca_get_effective_result(fg->vterm_voter);
-			mca_vote(fg->vterm_voter, "losslessRec", true,
-				 vterm - 10);
+		if (fg->cfg.support_base_flip || fg->cfg.base_flip_same) {
+			mca_vote(fg->charge_limit_voter, "losslessRec", true, 600);
+			mca_vote(fg->flip_charge_curr_voter, "losslessRec", true, 100);
+		} else if (fg->cfg.support_lossless_curr_limit) {
 			mca_vote(fg->charge_limit_voter, "losslessRec", true,
-				 350);
+				 fg->cfg.lossless_curr_limit);
 		}
 	}
 	mca_log_info(
@@ -2332,7 +2563,8 @@ static int mca_strategy_update_fg_info(struct strategy_fg *fg)
 		fg->cyclecount_hundred = fg->batt_cyclecount / 100;
 		mca_charge_mievent_report(CHARGE_DFX_BATTERY_CYCLECOUNT,
 					  &fg->batt_cyclecount, 1);
-		strategy_fg_set_clear_count_data(fg);
+		if (fg->cfg.clear_CC_per_hundred)
+			strategy_fg_set_clear_count_data(fg);
 	}
 
 	fg->batt_current = fg->batt_info.curr;
@@ -2381,6 +2613,7 @@ enum mievent_battery_temp_abnormal_ele {
 static int fg_abnormal_temp_notify_mievent(struct strategy_fg *fg)
 {
 	int param[MIEVENT_BATTERY_TEMP_PARAM_MAX] = { 0 };
+	int ret;
 
 	if (fg->batt_temperature <= BATTERY_TEMP_HOT_THRESHOLD &&
 	    fg->batt_temperature >= BATTERY_TEMP_COLD_THRESHOLD) {
@@ -2393,15 +2626,19 @@ static int fg_abnormal_temp_notify_mievent(struct strategy_fg *fg)
 		(fg->chg_status == POWER_SUPPLY_STATUS_CHARGING) ? 1 : 0;
 	param[MIEVENT_BATTERY_TEMP_PARAM_TBOARD] = fg->thermal_board_temp;
 	if (fg->batt_temperature < BATTERY_TEMP_COLD_THRESHOLD) {
-		platform_fg_ops_get_temp_min(
+		ret = platform_fg_ops_get_temp_min(
 			FG_IC_MASTER,
 			&param[MIEVENT_BATTERY_TEMP_PARAM_TBAT_MIN]);
+		if (ret < 0)
+			return ret;
 		mca_charge_mievent_report(CHARGE_DFX_BATTERY_TEMP_COLD, param,
 					  MIEVENT_BATTERY_TEMP_PARAM_MAX);
 	} else if (fg->batt_temperature > BATTERY_TEMP_HOT_THRESHOLD) {
-		platform_fg_ops_get_temp_max(
+		ret = platform_fg_ops_get_temp_max(
 			FG_IC_MASTER,
 			&param[MIEVENT_BATTERY_TEMP_PARAM_TBAT_MAX]);
+		if (ret < 0)
+			return ret;
 		mca_charge_mievent_report(CHARGE_DFX_BATTERY_TEMP_HOT, param,
 					  MIEVENT_BATTERY_TEMP_PARAM_MAX);
 	}
@@ -2459,8 +2696,172 @@ static int fg_update_batt_health(struct strategy_fg *fg)
 	return 0;
 }
 
+#define FG_DFX_CHECK_INTERVAL_S 100
+
+static void strategy_fg_capacity_dfx(struct strategy_fg *fg)
+{
+	time64_t now = ktime_get_boottime_seconds();
+	bool default_fcc;
+	int report[8];
+
+	if (now - fg->dfx_not_stop_time >= FG_DFX_CHECK_INTERVAL_S) {
+		if (fg->batt_ui_soc == 100 && fg->is_eu_model &&
+		    fg->chg_status == POWER_SUPPLY_STATUS_CHARGING) {
+			report[0] = fg->batt_current;
+			report[1] = fg->batt_voltage;
+			report[2] = fg->batt_temperature;
+			report[3] = fg->batt_cyclecount;
+			mca_charge_mievent_report(CHARGE_DFX_NOT_STOP_CHG_ERR,
+						  report, 4);
+		}
+		fg->dfx_not_stop_time = now;
+	}
+
+	if (now - fg->dfx_capacity_time < FG_DFX_CHECK_INTERVAL_S)
+		return;
+	if (fg->batt_auth && fg->batt_dc > 0 && !fg->fg_error &&
+	    !platform_fg_ops_get_fcc_default(FG_IC_MASTER, &default_fcc) &&
+	    (fg->batt_rm >= (s64)fg->batt_dc * 11 / 10 ||
+	     fg->batt_fcc < 1000001 ||
+	     fg->batt_fcc >= (s64)fg->batt_dc * 11 / 10 || default_fcc)) {
+		report[0] = fg->batt_rsoc;
+		report[1] = fg->batt_ui_soc;
+		report[2] = fg->batt_voltage;
+		report[3] = fg->batt_temperature;
+		report[4] = fg->batt_rm;
+		report[5] = fg->dfx_last_rm;
+		report[6] = fg->batt_fcc;
+		report[7] = fg->dfx_last_fcc;
+		mca_charge_mievent_report(CHARGE_DFX_RM_FCC_ERR, report, 8);
+	}
+	fg->dfx_capacity_time = now;
+	fg->dfx_last_rm = fg->batt_rm;
+	fg->dfx_last_fcc = fg->batt_fcc;
+}
+
+static void strategy_fg_recharge_dfx(struct strategy_fg *fg)
+{
+	time64_t now = ktime_get_boottime_seconds();
+	int report[4];
+
+	if (now - fg->dfx_rechg_time < FG_DFX_CHECK_INTERVAL_S)
+		return;
+	if (fg->recharging && fg->is_eu_model && fg->batt_ui_soc > 95) {
+		report[0] = fg->batt_ui_soc;
+		report[1] = fg->batt_voltage;
+		report[2] = fg->batt_temperature;
+		report[3] = fg->batt_cyclecount;
+		mca_charge_mievent_report(CHARGE_DFX_RECHG_SOC_ERR, report, 4);
+	}
+	fg->dfx_rechg_time = now;
+}
+
+static void strategy_fg_status_dfx(struct strategy_fg *fg, bool prohibit_jump)
+{
+	int report[10];
+	int abnormal[MCA_FG_ABNORMAL_INFO_COUNT];
+	int csd;
+	bool jump;
+
+	if (!platform_fg_ops_get_csd_flag(FG_IC_MASTER, &csd) &&
+	    csd != fg->dfx_last_csd_flag) {
+		if (csd)
+			mca_charge_mievent_report(CHARGE_DFX_CSD_FLAG, &csd, 1);
+		else
+			mca_charge_mievent_set_state(MIEVENT_STATE_END,
+						     CHARGE_DFX_CSD_FLAG);
+		fg->dfx_last_csd_flag = csd;
+	}
+
+	jump = (fg->dfx_last_ui_soc >= 20 && !fg->batt_ui_soc) ||
+		(fg->dfx_last_rsoc >= 20 && !fg->batt_rsoc) ||
+		(fg->batt_ui_soc > 20 &&
+		 abs(fg->batt_ui_soc - fg->dfx_last_ui_soc) > 1) ||
+		(fg->batt_rsoc > 10 && fg->batt_rsoc != 100 &&
+		 abs(fg->batt_rsoc - fg->dfx_last_rsoc) >= 6);
+	if (fg->dfx_soc_valid && prohibit_jump && jump) {
+		report[0] = fg->dfx_last_ui_soc;
+		report[1] = fg->dfx_last_rsoc;
+		report[2] = fg->batt_ui_soc;
+		report[3] = fg->batt_rsoc;
+		report[4] = fg->batt_temperature;
+		report[5] = fg->batt_voltage;
+		report[6] = fg->power_present;
+		report[7] = fg->batt_current;
+		report[8] = fg->batt_fcc;
+		if (!platform_fg_ops_get_batt_qmax(FG_IC_MASTER, &report[9]))
+			mca_charge_mievent_report(CHARGE_DFX_SOC_JUMP, report, 10);
+	} else {
+		mca_charge_mievent_set_state(MIEVENT_STATE_END, CHARGE_DFX_SOC_JUMP);
+	}
+	fg->dfx_soc_valid = true;
+	fg->dfx_last_ui_soc = fg->batt_ui_soc;
+	fg->dfx_last_rsoc = fg->batt_rsoc;
+
+	if (platform_fg_ops_get_batt_abnormal_info_checked(FG_IC_MASTER, abnormal))
+		return;
+	report[4] = fg->batt_ui_soc;
+	report[5] = fg->batt_voltage;
+	report[6] = fg->batt_current;
+	report[7] = fg->batt_temperature;
+	if (fg->dfx_abnormal_valid &&
+	    (fg->dfx_last_cov != abnormal[10] || fg->dfx_last_hcov != abnormal[12])) {
+		memcpy(report, &abnormal[10], 4 * sizeof(int));
+		mca_charge_mievent_report(CHARGE_DFX_BATTERY_COV, report, 8);
+	}
+	if (fg->dfx_abnormal_valid &&
+	    (fg->dfx_last_occ != abnormal[14] || fg->dfx_last_hocc != abnormal[16])) {
+		memcpy(report, &abnormal[14], 4 * sizeof(int));
+		mca_charge_mievent_report(CHARGE_DFX_BATTERY_OCC, report, 8);
+	}
+	fg->dfx_abnormal_valid = true;
+	fg->dfx_last_cov = abnormal[10];
+	fg->dfx_last_hcov = abnormal[12];
+	fg->dfx_last_occ = abnormal[14];
+	fg->dfx_last_hocc = abnormal[16];
+}
+
 #define BATTEY_CAPACITY_CRITICAL_LOW 10
 #define BATTERY_CYCLE_COUNT_PERIOID 100
+static int mca_strategy_check_fast_mode_times(struct strategy_fg *fg)
+{
+	int times = 0;
+	int ret = 0;
+
+	if (!fg->cfg.support_fast_mode_when_charging)
+		return 0;
+	mutex_lock(&fg->fast_mode_lock);
+	if (fg->fast_mode_stopping)
+		goto unlock;
+	ret = platform_fg_ops_get_fast_mode_times(FG_IC_MASTER, &times);
+	if (ret)
+		goto unlock;
+	if (fg->power_present && !times)
+		ret = platform_fg_ops_set_fast_mode_times(FG_IC_MASTER,
+							fg->cfg.fast_mode_charging_times);
+	else if (!fg->power_present && times)
+		ret = platform_fg_ops_set_fast_mode_times(FG_IC_MASTER, 0);
+ unlock:
+	mutex_unlock(&fg->fast_mode_lock);
+	return ret;
+}
+
+static int mca_strategy_clear_fast_mode_times(struct strategy_fg *fg)
+{
+	int times = 0;
+	int ret;
+
+	if (!fg->cfg.support_fast_mode_when_charging)
+		return 0;
+	mutex_lock(&fg->fast_mode_lock);
+	fg->fast_mode_stopping = true;
+	ret = platform_fg_ops_get_fast_mode_times(FG_IC_MASTER, &times);
+	if (!ret && times > 0)
+		ret = platform_fg_ops_set_fast_mode_times(FG_IC_MASTER, 0);
+	mutex_unlock(&fg->fast_mode_lock);
+	return ret;
+}
+
 static int fg_update_status(struct strategy_fg *fg, bool prohibit_jump)
 {
 	int ret;
@@ -2489,6 +2890,7 @@ static int fg_update_status(struct strategy_fg *fg, bool prohibit_jump)
 	strategy_fg_report_battery_status_changed(fg);
 
 	fg_abnormal_temp_notify_mievent(fg);
+	strategy_fg_status_dfx(fg, prohibit_jump);
 
 	mca_log_err(
 		"UISOC:%d CURRENT:%d RSOC:%d VOLTAGE:%d TEMP:%d PVBAT:%d PIBAT:%d PTBAT:%d HEALTH:%d\n",
@@ -2592,8 +2994,8 @@ static void strategy_fg_monitor_workfunc(struct work_struct *work)
 			flag |= platform_fg_ops_probe_ok(FG_IC_SLAVE,
 							 &slave_ok);
 		if (flag) {
-			mca_queue_delayed_work(&fg->monitor_work,
-					       msecs_to_jiffies(1000));
+			fg_queue(fg, &fg->monitor_work,
+				 msecs_to_jiffies(1000), WORK_MCA);
 			return;
 		}
 		prohibit_jump = false;
@@ -2621,9 +3023,14 @@ static void strategy_fg_monitor_workfunc(struct work_struct *work)
 	if (!fg->voter_ok)
 		strategy_fg_init_voter(fg);
 
+	mca_strategy_check_batt_emerg(fg);
+	mca_strategy_check_fast_mode_times(fg);
 	ret = fg_update_status(fg, prohibit_jump);
+	if (!ret)
+		strategy_fg_capacity_dfx(fg);
 	strategy_fg_update_qbg_chg_data(fg);
 	mca_strategy_check_termination(fg);
+	strategy_fg_soc_not_full_dfx(fg);
 	if (fg->cfg.base_flip_same) {
 		int cold_zone = 0;
 
@@ -2632,9 +3039,12 @@ static void strategy_fg_monitor_workfunc(struct work_struct *work)
 			STRATEGY_STATUS_TYPE_JEITA_COLD_ZONE, &cold_zone);
 		fg->cold_zone = cold_zone;
 	}
+	mca_strategy_check_soc_smooth(fg);
 	mca_strategy_force_fw_report_full(fg);
 	charge_slowly_monitor_func(fg);
 	mca_strategy_check_recharge(fg);
+	if (!ret)
+		strategy_fg_recharge_dfx(fg);
 	if (hwid && hwid->country_version == CountryCN && fg->cfg.support_fl4p0)
 		mca_strategy_check_fl4p0_status(fg);
 	if (fg->cfg.support_lossless_rechg)
@@ -2642,8 +3052,8 @@ static void strategy_fg_monitor_workfunc(struct work_struct *work)
 	fg_check_batt_auth(fg);
 
 	strategy_fg_adjust_interval(fg);
-	mca_queue_delayed_work(&fg->monitor_work,
-			       msecs_to_jiffies(fg->update_interval));
+	fg_queue(fg, &fg->monitor_work,
+		 msecs_to_jiffies(fg->update_interval), WORK_MCA);
 }
 
 static void strategy_fg_dtpt_monitor_work(struct work_struct *work)
@@ -2668,11 +3078,35 @@ static void strategy_fg_dtpt_monitor_work(struct work_struct *work)
 							   &slave_soa_alert);
 	}
 
+	if (ret)
+		goto reschedule;
+
 	master_isc_alert = max(master_isc_alert, slave_isc_alert);
 	master_soa_alert = max(master_soa_alert, slave_soa_alert);
 
 	mca_log_info("isc_alert = %d, soa_alert = %d\n", master_isc_alert,
 		     master_soa_alert);
+
+	if (master_isc_alert != fg->dfx_last_isc_level) {
+		switch (master_isc_alert) {
+		case 0:
+			mca_charge_mievent_set_state(MIEVENT_STATE_END,
+						     CHARGE_DFX_ISP_LEVEL_ONE);
+			mca_charge_mievent_set_state(MIEVENT_STATE_END,
+						     CHARGE_DFX_ISP_LEVEL_TWO);
+			mca_charge_mievent_set_state(MIEVENT_STATE_END,
+						     CHARGE_DFX_ISP_LEVEL_THREE);
+			break;
+		case 1:
+		case 2:
+		case 3:
+			mca_charge_mievent_report(CHARGE_DFX_ISP_LEVEL_ONE +
+						  master_isc_alert - 1,
+						  &master_isc_alert, 1);
+			break;
+		}
+		fg->dfx_last_isc_level = master_isc_alert;
+	}
 
 	if (master_isc_alert == 3 || master_soa_alert)
 		dtpt_status = 1;
@@ -2685,8 +3119,9 @@ static void strategy_fg_dtpt_monitor_work(struct work_struct *work)
 				       MCA_EVENT_BATTERY_DTPT, &dtpt_status);
 	}
 
-	schedule_delayed_work(&fg->dtpt_monitor_work,
-			      msecs_to_jiffies(interval));
+reschedule:
+	fg_queue(fg, &fg->dtpt_monitor_work,
+		 msecs_to_jiffies(interval), WORK_SYSTEM);
 }
 
 static void strategy_fl4p0_calibration_work(struct work_struct *work)
@@ -2713,8 +3148,8 @@ static void strategy_fl4p0_calibration_work(struct work_struct *work)
 		return;
 	}
 
-	schedule_delayed_work(&fg->fl4p0_calibration_work,
-			      msecs_to_jiffies(5000));
+	fg_queue(fg, &fg->fl4p0_calibration_work,
+		 msecs_to_jiffies(5000), WORK_SYSTEM);
 }
 
 static void strategy_force_report_full_work(struct work_struct *work)
@@ -2723,7 +3158,8 @@ static void strategy_force_report_full_work(struct work_struct *work)
 					      force_report_full_work.work);
 	static int count = 0;
 
-	if (!fg->power_present || !fg->fast_charge || fg->charging_done) {
+	if (!fg->power_present || !fg->fast_charge || fg->charging_done ||
+	    fg->batt_cyclecount >= fg->cfg.drop_fv_cycle) {
 		count = 0;
 		return;
 	}
@@ -2739,8 +3175,8 @@ static void strategy_force_report_full_work(struct work_struct *work)
 	}
 
 	if (++count < FG_FORCE_REPORT_FULL_TIMES)
-		schedule_delayed_work(&fg->force_report_full_work,
-				      msecs_to_jiffies(8000));
+		fg_queue(fg, &fg->force_report_full_work,
+			 msecs_to_jiffies(8000), WORK_SYSTEM);
 	else
 		count = 0;
 }
@@ -2813,8 +3249,8 @@ static void strategy_nvt1000_ota_monitor_work(struct work_struct *work)
 		return;
 	}
 
-	queue_delayed_work(system_wq, &fg->ota_update_work,
-			   msecs_to_jiffies(NVT1000_OTA_MONITOR_INTERVAL));
+	fg_queue(fg, &fg->ota_update_work,
+		 msecs_to_jiffies(NVT1000_OTA_MONITOR_INTERVAL), WORK_SYSTEM);
 }
 
 static int strategy_fg_get_parallel_rsoc(struct strategy_fg *fg, int *rsoc)
@@ -3074,6 +3510,12 @@ int strategy_lossless_rechg_parse_dt(struct strategy_fg *fg)
 		fg->cfg.rechg_cfg.rest_time = idata[2];
 	}
 
+	fg->cfg.support_lossless_curr_limit =
+		of_property_read_bool(node, "support-lossless-curr-limit");
+	if (fg->cfg.support_lossless_curr_limit)
+		ret = mca_parse_dts_u32(node, "lossless_curr_limit",
+				      &fg->cfg.lossless_curr_limit, 0);
+
 	return ret;
 }
 
@@ -3081,6 +3523,12 @@ int strategy_full_design_parse_dt(struct strategy_fg *fg)
 {
 	struct device_node *node = fg->dev->of_node;
 	const struct mca_hwid *hwid = mca_get_hwid_info();
+	int capacity_comp, capacity_comp_gl;
+
+	(void)mca_parse_dts_u32(node, "capacity_comp", &capacity_comp, 0);
+	(void)mca_parse_dts_u32(node, "capacity_comp_gl", &capacity_comp_gl, 0);
+	fg->cfg.capacity_comp = hwid && hwid->country_version != CountryCN ?
+		capacity_comp_gl : capacity_comp;
 
 	fg->support_full_design_gl =
 		of_property_read_bool(node, "support_full_design_gl");
@@ -3298,6 +3746,14 @@ static int strategy_fg_parse_dt(struct strategy_fg *fg)
 	ret |= mca_parse_dts_u32(node, "fg_hightemp_vterm",
 				 &(fg->cfg.fg_hightemp_vterm),
 				 STRATEGY_FG_DEFAULT_HIGH_TEMP_VTERM);
+	ret |= mca_parse_dts_u32(node, "vterm_delta",
+				 &fg->cfg.vterm_delta, 7);
+	ret |= mca_parse_dts_u32(node, "clear_CC_per_hundred",
+				 &fg->cfg.clear_CC_per_hundred, 1);
+	ret |= mca_parse_dts_u32(node, "drop_fv_cycle",
+				 &fg->cfg.drop_fv_cycle, 0);
+	fg->support_normal_force_full =
+		of_property_read_bool(node, "support_normal_force_full");
 	ret |= mca_parse_dts_u32(node, "terminated_by_cp",
 				 &(fg->cfg.terminated_by_cp),
 				 STRATEGY_FG_TERMINATED_BY_CP);
@@ -3311,6 +3767,10 @@ static int strategy_fg_parse_dt(struct strategy_fg *fg)
 	mca_parse_dts_u32(node, "support_nvt1000_ota",
 			  &(fg->cfg.support_nvt1000_ota), 0);
 	fg->cfg.support_qbg = !!of_find_property(node, "support-qbg", NULL);
+	mca_parse_dts_u32(node, "support-fast-mode-when-charging",
+			  &fg->cfg.support_fast_mode_when_charging, 0);
+	mca_parse_dts_u32(node, "fast-mode-charging-times",
+			  &fg->cfg.fast_mode_charging_times, 7200);
 	if (ret) {
 		mca_log_err("strategy fg parse dt failed, ret=%d\n", ret);
 	}
@@ -3445,6 +3905,7 @@ static int strategy_fg_ops_set_charging_done(void *data, bool charging_done)
 		fg->lossless_recharge = false;
 		fg->near_vterm = false;
 		fg->ffc_continue_charge = false;
+		fg->chg_done_cnt++;
 		if (fg->is_eu_model) {
 			if (fg->batt_rsoc < 100) {
 				fg->en_smooth_full = true;
@@ -3461,9 +3922,17 @@ static int strategy_fg_ops_set_charging_done(void *data, bool charging_done)
 		}
 		if (fg->cfg.fg_type > MCA_FG_TYPE_SINGLE_NUM_MAX)
 			strategy_fg_reset_co_to_default(fg);
+		fg->charging_done_time = ktime_get_boottime_seconds();
+		if (fg->batt_rsoc != 100 &&
+		    (fg->fast_charge || fg->support_normal_force_full)) {
+			platform_fg_ops_set_force_report_full(FG_IC_MASTER);
+			if (fg->cfg.fg_type > MCA_FG_TYPE_SINGLE_NUM_MAX)
+				platform_fg_ops_set_force_report_full(FG_IC_SLAVE);
+		}
 	} else {
 		fg->charging_done = false;
 		fg->en_smooth_full = false;
+		fg->charging_done_time = 0;
 	}
 
 	return 0;
@@ -3594,6 +4063,31 @@ static int strategy_fg_ops_get_fcc(void *data, int *fcc)
 
 	*fcc = fg->batt_fcc;
 
+	return 0;
+}
+
+static int strategy_fg_ops_get_comp_fcc(void *data, int *fcc)
+{
+	struct strategy_fg *fg = data;
+
+	if (!fg || !fg->fg_init_flag)
+		return -1;
+
+	*fcc = min(fg->batt_fcc + fg->cfg.capacity_comp, fg->batt_dc);
+	return 0;
+}
+
+static int strategy_fg_ops_get_comp_rm(void *data, int *rm)
+{
+	struct strategy_fg *fg = data;
+	int fcc;
+
+	if (!fg || !fg->fg_init_flag)
+		return -1;
+
+	fcc = min(fg->batt_fcc + fg->cfg.capacity_comp, fg->batt_dc);
+	/* Preserve the stock mAh truncation before applying the raw SOC. */
+	*rm = ((fcc / 1000) * fg->batt_raw_soc / 10000) * 1000;
 	return 0;
 }
 
@@ -3794,6 +4288,7 @@ static int mca_strategy_fg_shutdown_cb(struct notifier_block *nb,
 		mca_log_err("store uisoc: %d to onewire dev\n",
 			    fg->batt_ui_soc);
 
+	mca_strategy_clear_fast_mode_times(fg);
 	return NOTIFY_DONE;
 }
 
@@ -3802,13 +4297,14 @@ static void strategy_batt_abnormal_dfx_work(struct work_struct *work)
 	struct strategy_fg *fg = container_of(to_delayed_work(work),
 					      struct strategy_fg,
 					      batt_abnormal_dfx_work);
-	int info[10] = { 0 };
+	int info[MCA_FG_ABNORMAL_INFO_COUNT] = { 0 };
 	u32 last_ocd = 0, last_hocd = 0;
 	u32 last_cuv = 0, last_hcuv = 0;
 	u32 last_hscd = 0;
 	int report[7];
 
-	platform_fg_ops_get_batt_abnormal_info(FG_IC_MASTER, info);
+	if (platform_fg_ops_get_batt_abnormal_info_checked(FG_IC_MASTER, info))
+		return;
 	charger_partition_read_ocd_count(&last_ocd, &last_hocd);
 	charger_partition_read_cuv_count(&last_cuv, &last_hcuv);
 	charger_partition_read_hscd_count(&last_hscd);
@@ -3852,6 +4348,28 @@ static void strategy_batt_abnormal_dfx_work(struct work_struct *work)
 	}
 }
 
+static int strategy_fg_ops_set_allow_new_soc_smooth(void *data, int allow)
+{
+	struct strategy_fg *fg = data;
+
+	if (!fg || !fg->fg_init_flag)
+		return -1;
+	WRITE_ONCE(fg->allow_new_soc_smooth, allow);
+	return 0;
+}
+
+static int strategy_fg_ops_set_dynamic_fv(void *data, int fv)
+{
+	struct strategy_fg *fg = data;
+
+	if (!fg || !fg->fg_init_flag)
+		return -1;
+	if (fg->cfg.fg_type == MCA_FG_TYPE_PARALLEL)
+		return 0;
+
+	return platform_fg_ops_set_dynamic_fv(FG_IC_MASTER, fv);
+}
+
 static struct strategy_fg_class_ops g_strategy_fg_ops = {
 	.strategy_fg_is_init_ok = strategy_fg_ops_is_init_ok,
 	.strategy_fg_is_chip_ok = strategy_fg_ops_is_chip_ok,
@@ -3873,12 +4391,16 @@ static struct strategy_fg_class_ops g_strategy_fg_ops = {
 	.strategy_fg_get_dc = strategy_fg_ops_get_dc,
 	.strategy_fg_get_rm = strategy_fg_ops_get_rm,
 	.strategy_fg_get_fcc = strategy_fg_ops_get_fcc,
+	.strategy_fg_get_comp_fcc = strategy_fg_ops_get_comp_fcc,
+	.strategy_fg_get_comp_rm = strategy_fg_ops_get_comp_rm,
 	.strategy_fg_get_health = strategy_fg_ops_get_health,
 	.strategy_fg_get_first_termination = strategy_fg_ops_get_first_termiation,
 	.strategy_fg_get_pack_vendor_id = strategy_fg_ops_get_pack_vendor_id,
 	.strategy_fg_get_thermal_temperature = strategy_fg_ops_get_thermal_temp,
 	.strategy_fg_get_soh = strategy_fg_ops_get_soh,
 	.strategy_fg_get_temp_offset_flag = strategy_fg_ops_get_temp_offset_flag,
+	.strategy_fg_set_allow_new_soc_smooth = strategy_fg_ops_set_allow_new_soc_smooth,
+	.strategy_fg_set_dynamic_fv = strategy_fg_ops_set_dynamic_fv,
 };
 
 static void delay_reset_full_flag_work(struct work_struct *work)
@@ -3902,6 +4424,12 @@ static int strategy_fg_process_event(int event, int value, void *data)
 
 	mca_log_info("receive event %d, value %d", event, value);
 	switch (event) {
+	case MCA_EVENT_BATT_EMERG:
+		mutex_lock(&info->batt_emerg_lock);
+		info->batt_emerg_load_pending = true;
+		strategy_fg_load_batt_emerg(info);
+		mutex_unlock(&info->batt_emerg_lock);
+		break;
 	case MCA_EVENT_USB_CONNECT:
 	case MCA_EVENT_WIRELESS_CONNECT:
 		info->power_present = true;
@@ -3921,15 +4449,12 @@ static int strategy_fg_process_event(int event, int value, void *data)
 		}
 		mca_log_info("plugin keep_full_flag: %d, plugin_time: %lld\n",
 			     info->keep_full_flag, info->plugin_time);
-		mca_mod_delayed_work(
-			&info->monitor_work,
-			msecs_to_jiffies(STRATEGY_FG_WORK_INTERVAL_FAST));
+		fg_queue(info, &info->monitor_work,
+			 msecs_to_jiffies(STRATEGY_FG_WORK_INTERVAL_FAST), WORK_MCA_MOD);
 		cancel_delayed_work_sync(&info->delay_reset_full_flag_work);
 		if (info->cfg.support_dtpt)
-			schedule_delayed_work(
-				&info->dtpt_monitor_work,
-				msecs_to_jiffies(
-					STRATEGY_FG_WORK_INTERVAL_DTPT));
+			fg_queue(info, &info->dtpt_monitor_work,
+				 msecs_to_jiffies(STRATEGY_FG_WORK_INTERVAL_DTPT), WORK_SYSTEM);
 		if (info->cfg.support_nvt1000_ota)
 			cancel_delayed_work_sync(&info->ota_update_work);
 		break;
@@ -3949,16 +4474,23 @@ static int strategy_fg_process_event(int event, int value, void *data)
 		}
 		mca_vote(info->iterm_voter, "calibration", false, 0);
 		mca_vote(info->charge_limit_voter, "qc_done", false, 0);
+		mca_vote(info->charge_limit_voter, "losslessRec", false, 0);
 		info->recharging = false;
 		info->power_present = false;
+		WRITE_ONCE(info->allow_new_soc_smooth, 0);
+		info->chg_done_cnt = 0;
+		info->check_soc_smooth_flag = false;
+		info->start_pmic_chg_flag = false;
+		info->need_lossless_recharge = false;
+		info->charging_done_time = 0;
 		info->en_smooth_full = false;
 		info->near_vterm = false;
 
 		mca_log_info("plugout keep_full_flag = %d\n",
 			     info->keep_full_flag);
 		if (info->keep_full_flag)
-			schedule_delayed_work(&info->delay_reset_full_flag_work,
-					      msecs_to_jiffies(60 * 1000));
+			fg_queue(info, &info->delay_reset_full_flag_work,
+				 msecs_to_jiffies(60 * 1000), WORK_SYSTEM);
 		if (info->cfg.support_dtpt)
 			cancel_delayed_work_sync(&info->dtpt_monitor_work);
 		if (info->cfg.fg_type > MCA_FG_TYPE_SINGLE_NUM_MAX) {
@@ -3976,10 +4508,9 @@ static int strategy_fg_process_event(int event, int value, void *data)
 			platform_fg_ops_get_ota_update_flag(FG_IC_MASTER,
 							    &ota_flag);
 			if (ota_flag == NVT1000_OTA_UPDATE_FLAG)
-				queue_delayed_work(
-					system_wq, &info->ota_update_work,
-					msecs_to_jiffies(
-						NVT1000_OTA_MONITOR_INTERVAL));
+				fg_queue(info, &info->ota_update_work,
+					 msecs_to_jiffies(NVT1000_OTA_MONITOR_INTERVAL),
+					 WORK_SYSTEM);
 		}
 		break;
 	case MCA_EVENT_IS_EU_MODEL:
@@ -4066,6 +4597,129 @@ static int strategy_fg_thermal_notifier_cb(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+static void strategy_fg_overvoltage_uevent(bool active)
+{
+	const struct mca_event_notify_data n_data = {
+		.event = active ? "CHARGE_DFX_BATTERY_OVERVOLTAGE=1" :
+				  "CHARGE_DFX_BATTERY_OVERVOLTAGE=0",
+		.event_len = sizeof("CHARGE_DFX_BATTERY_OVERVOLTAGE=1") - 1,
+	};
+
+	mca_event_report_uevent(&n_data);
+}
+
+static void strategy_batt_overvoltage_dfx_work(struct work_struct *work)
+{
+	struct strategy_fg *fg = container_of(to_delayed_work(work),
+					      struct strategy_fg,
+					      batt_overvoltage_dfx_work);
+	time64_t now = ktime_get_boottime_seconds();
+	int target, voltage, slave_voltage;
+	int report[4];
+	int delta;
+
+	if (READ_ONCE(fg->dfx_stopping) || fg->dfx_ov_reports >= 5)
+		return;
+	if (!fg->fg_init_flag || fg->fg_error || !fg->voter_ok)
+		goto reschedule;
+	if (mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_JEITA,
+					 STRATEGY_STATUS_TYPE_JEITA_VFLOAT,
+					 &target) || target <= 0)
+		goto reschedule;
+	if (target < fg->dfx_last_vfloat) {
+		if (target < 4200)
+			fg->dfx_fv_drop_time = now;
+		else
+			fg->dfx_fv_drop = true;
+	}
+	fg->dfx_last_vfloat = target;
+	voltage = READ_ONCE(fg->batt_voltage);
+	/* The fast monitor already refreshes voltage once per second. */
+	if (fg->cfg.capacity_comp ||
+	    READ_ONCE(fg->update_interval) != STRATEGY_FG_WORK_INTERVAL_FAST) {
+		switch (fg->cfg.fg_type) {
+		case MCA_FG_TYPE_SINGLE:
+			if (platform_fg_ops_get_volt(FG_IC_MASTER, &voltage))
+				goto reschedule;
+			break;
+		case MCA_FG_TYPE_PARALLEL:
+			if (platform_fg_ops_get_volt(FG_IC_MASTER, &voltage) ||
+			    platform_fg_ops_get_volt(FG_IC_SLAVE, &slave_voltage))
+				goto reschedule;
+			voltage = max(voltage, slave_voltage);
+			break;
+		default:
+			break;
+		}
+	}
+	delta = voltage - target;
+	if (delta <= 0) {
+		fg->dfx_fv_drop = false;
+		fg->dfx_ov_count = 0;
+		if (fg->dfx_ov_active) {
+			strategy_fg_overvoltage_uevent(false);
+			fg->dfx_ov_active = false;
+		}
+		goto reschedule;
+	}
+	if (!mca_get_effective_result(fg->en_voter) || fg->dfx_fv_drop ||
+	    (target < 4200 && now - fg->dfx_fv_drop_time < 10))
+		goto reschedule;
+	if (fg->dfx_ov_count < 5)
+		fg->dfx_ov_count++;
+	if (delta > 5 || fg->dfx_ov_count >= 5) {
+		report[0] = target;
+		report[1] = voltage;
+		report[2] = fg->batt_cyclecount;
+		report[3] = fg->fast_charge;
+		mca_charge_mievent_report(CHARGE_DFX_BATTERY_OVER_VOLTAGE,
+					  report, ARRAY_SIZE(report));
+		strategy_fg_overvoltage_uevent(true);
+		fg->dfx_ov_active = true;
+		fg->dfx_ov_count = 0;
+		/* Stock ends this diagnostic work after five overvoltage reports. */
+		if (++fg->dfx_ov_reports >= 5)
+			return;
+	}
+reschedule:
+	if (!READ_ONCE(fg->dfx_stopping))
+		fg_queue(fg, &fg->batt_overvoltage_dfx_work,
+			 msecs_to_jiffies(1000), WORK_SYSTEM);
+}
+
+static void strategy_fg_cleanup(struct strategy_fg *fg)
+{
+	struct delayed_work *works[] = {
+		&fg->monitor_work, &fg->batt_overvoltage_dfx_work,
+		&fg->delay_reset_full_flag_work, &fg->reset_default_work,
+		&fg->batt_abnormal_dfx_work, &fg->dtpt_monitor_work,
+		&fg->fl4p0_calibration_work, &fg->force_report_full_work,
+		&fg->ota_update_work,
+	};
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&fg->work_lock, flags);
+	fg->stopping = true;
+	WRITE_ONCE(fg->dfx_stopping, true);
+	spin_unlock_irqrestore(&fg->work_lock, flags);
+	if (fg->sysfs_registered)
+		strategy_fg_auth_remove_group(fg->dev);
+	mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_FG, fg);
+	strategy_class_fg_ops_unregister(fg);
+	if (fg->panel_registered)
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_PANEL, &fg->panel_nb);
+	if (fg->thermal_registered)
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_THERMAL_TEMP,
+						  &fg->thermal_board_nb);
+	if (fg->reboot_registered)
+		unregister_reboot_notifier(&fg->reboot_nb);
+	for (i = 0; i < ARRAY_SIZE(works); i++)
+		cancel_delayed_work_sync(works[i]);
+	if (fg->batt_psy)
+		power_supply_put(fg->batt_psy);
+}
+
 static int strategy_fg_probe(struct platform_device *pdev)
 {
 	struct strategy_fg *fg;
@@ -4078,39 +4732,19 @@ static int strategy_fg_probe(struct platform_device *pdev)
 		mca_log_err("out of memory\n");
 		return -ENOMEM;
 	}
+	spin_lock_init(&fg->work_lock);
+	mutex_init(&fg->batt_emerg_lock);
+	mutex_init(&fg->fast_mode_lock);
 	fg->dev = &pdev->dev;
 	platform_set_drvdata(pdev, fg);
-	ret = strategy_fg_parse_dt(fg);
-	if (ret) {
-		ret = -EPROBE_DEFER;
-		mca_log_err("fg device found: %d\n", ret);
-		if (probe_cnt > PROBE_CNT_MAX)
-			return 0;
-		else
-			return ret;
-	}
-
-	fg->batt_psy = power_supply_get_by_name("battery");
-	charger_partition_get_eu_model(&fg->is_eu_model);
-	if (fg->is_eu_model)
-		fg->boot_update_soc = true;
-	mca_log_info("probe is_eu_model[%d]\n", fg->is_eu_model);
-	INIT_DELAYED_WORK(&fg->monitor_work, strategy_fg_monitor_workfunc);
-	mca_queue_delayed_work(&fg->monitor_work, 0);
-	ret = strategy_class_fg_ops_register(fg, &g_strategy_fg_ops);
-	strategy_fg_auth_create_group(fg->dev);
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_FG,
-					strategy_fg_process_event,
-					strategy_fg_get_status, NULL, fg);
+	INIT_DELAYED_WORK(&fg->batt_overvoltage_dfx_work,
+			  strategy_batt_overvoltage_dfx_work);
 	INIT_DELAYED_WORK(&fg->delay_reset_full_flag_work,
 			  delay_reset_full_flag_work);
 	INIT_DELAYED_WORK(&fg->reset_default_work,
 			  strategy_fg_reset_default_work);
 	INIT_DELAYED_WORK(&fg->batt_abnormal_dfx_work,
 			  strategy_batt_abnormal_dfx_work);
-	queue_delayed_work(system_wq, &fg->batt_abnormal_dfx_work,
-			   msecs_to_jiffies(STRATEGY_FG_ABNORMAL_DFX_DELAY));
-	strategy_fg_init_voter(fg);
 	INIT_DELAYED_WORK(&fg->dtpt_monitor_work,
 			  strategy_fg_dtpt_monitor_work);
 	INIT_DELAYED_WORK(&fg->fl4p0_calibration_work,
@@ -4121,29 +4755,80 @@ static int strategy_fg_probe(struct platform_device *pdev)
 			  strategy_nvt1000_ota_monitor_work);
 	fg->fake_bap_match = STRATEGY_FG_FAKE_BAP_MATCH_NONE;
 	fg->fake_soc = STRATEGY_FG_FAKE_SOC_NONE;
+	fg->batt_ui_soc = STRATEGY_FG_ERROR_FAKE_SOC;
 	fg->fake_temp = STRATEGY_FG_FAKE_TEMP_NONE;
 	fg->update_period = STRATEGY_FG_UPDATE_PERIOD_NONE;
 	fg->batt_health = POWER_SUPPLY_HEALTH_GOOD;
+	INIT_DELAYED_WORK(&fg->monitor_work, strategy_fg_monitor_workfunc);
+	ret = strategy_fg_parse_dt(fg);
+	if (ret) {
+		ret = -EPROBE_DEFER;
+		mca_log_err("fg device found: %d\n", ret);
+		goto err_cleanup;
+	}
+
+	fg->batt_psy = power_supply_get_by_name("battery");
+	charger_partition_get_eu_model(&fg->is_eu_model);
+	if (fg->is_eu_model)
+		fg->boot_update_soc = true;
+	mca_log_info("probe is_eu_model[%d]\n", fg->is_eu_model);
+	strategy_fg_init_voter(fg);
+	ret = strategy_class_fg_ops_register(fg, &g_strategy_fg_ops);
+	if (ret)
+		goto err_cleanup;
+	ret = strategy_fg_auth_create_group(fg->dev);
+	if (ret)
+		goto err_cleanup;
+	fg->sysfs_registered = true;
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_FG,
+					strategy_fg_process_event,
+					strategy_fg_get_status, NULL, fg);
+	if (ret)
+		goto err_cleanup;
 	fg->panel_nb.notifier_call = strategy_fg_panel_notifier_cb;
-	mca_event_block_notify_register(MCA_EVENT_TYPE_PANEL, &fg->panel_nb);
+	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_PANEL, &fg->panel_nb);
+	if (ret)
+		goto err_cleanup;
+	fg->panel_registered = true;
 	fg->thermal_board_nb.notifier_call = strategy_fg_thermal_notifier_cb;
-	mca_event_block_notify_register(MCA_EVENT_TYPE_THERMAL_TEMP,
-					&fg->thermal_board_nb);
+	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_THERMAL_TEMP,
+					      &fg->thermal_board_nb);
+	if (ret)
+		goto err_cleanup;
+	fg->thermal_registered = true;
 	fg->reboot_nb.notifier_call = mca_strategy_fg_shutdown_cb;
-	register_reboot_notifier(&fg->reboot_nb);
+	ret = register_reboot_notifier(&fg->reboot_nb);
+	if (ret)
+		goto err_cleanup;
+	fg->reboot_registered = true;
 
+	/* Producers start after initialization and callback publication. */
+	fg_queue(fg, &fg->monitor_work,
+		 0, WORK_MCA);
+	fg_queue(fg, &fg->batt_abnormal_dfx_work,
+		 msecs_to_jiffies(STRATEGY_FG_ABNORMAL_DFX_DELAY), WORK_SYSTEM);
 	if (fg->cfg.support_nvt1000_ota)
-		queue_delayed_work(
-			system_wq, &fg->ota_update_work,
-			msecs_to_jiffies(NVT1000_OTA_MONITOR_INTERVAL));
+		fg_queue(fg, &fg->ota_update_work,
+			 msecs_to_jiffies(NVT1000_OTA_MONITOR_INTERVAL), WORK_SYSTEM);
 
+	if (!ret)
+		fg_queue(fg, &fg->batt_overvoltage_dfx_work,
+			 msecs_to_jiffies(1000), WORK_SYSTEM);
 	mca_log_info("%s probe end\n", __func__);
+	return 0;
+
+err_cleanup:
+	strategy_fg_cleanup(fg);
+	platform_set_drvdata(pdev, NULL);
 	return ret;
 }
 
 static int strategy_fg_remove(struct platform_device *pdev)
 {
-	strategy_fg_auth_remove_group(&pdev->dev);
+	struct strategy_fg *fg = platform_get_drvdata(pdev);
+
+	strategy_fg_cleanup(fg);
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 
@@ -4182,7 +4867,8 @@ static int strategy_fg_resume(struct platform_device *pdev)
 		fg->resume_update_soc = false;
 	}
 
-	mca_queue_delayed_work(&fg->monitor_work, msecs_to_jiffies(interval));
+	fg_queue(fg, &fg->monitor_work,
+		 msecs_to_jiffies(interval), WORK_MCA);
 	return 0;
 }
 
@@ -4191,6 +4877,8 @@ static void strategy_fg_shutdown(struct platform_device *pdev)
 	struct strategy_fg *fg =
 		(struct strategy_fg *)platform_get_drvdata(pdev);
 
+	WRITE_ONCE(fg->dfx_stopping, true);
+	cancel_delayed_work_sync(&fg->batt_overvoltage_dfx_work);
 	mca_log_err(
 		"battery shutdown, soc: %d, rsoc: %d, vbat: %d, vbat_mean: %d, empty: %d\n",
 		fg->batt_ui_soc, fg->batt_rsoc, fg->batt_voltage,

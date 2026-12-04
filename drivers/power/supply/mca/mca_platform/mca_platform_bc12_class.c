@@ -24,10 +24,15 @@
 #include <linux/slab.h>
 #include <linux/kernel.h>
 #include <linux/device.h>
+#include <linux/mutex.h>
+#include <linux/srcu.h>
 #include <mca/common/mca_log.h>
 #include <mca/protocol/protocol_class.h>
 #include <mca/protocol/protocol_pd_class.h>
 #include <mca/platform/platform_bc12_class.h>
+
+#include "mca_bc12_lifecycle.h"
+#include "../mca_protocol/mca_protocol_lifecycle.h"
 
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "platform_bc12_class"
@@ -43,51 +48,94 @@ struct platform_class_bc12_info {
 	bool support_multi_bc12;
 };
 
-static struct platform_class_bc12_ops_data g_bc12_ops_data[BC12_MAX_ROLE];
+static DEFINE_MUTEX(bc12_ops_lock);
+DEFINE_STATIC_SRCU(bc12_ops_srcu);
+static struct platform_class_bc12_ops_data g_bc12_ops_data[BC12_MAX_ROLE][2];
+static struct platform_class_bc12_ops_data __rcu *bc12_active[BC12_MAX_ROLE];
+static unsigned int bc12_bank[BC12_MAX_ROLE];
 
 int platform_bc12_class_ops_register(unsigned int role,
 				     struct platform_bc12_class_ops *ops,
 				     void *data)
 {
+	struct platform_class_bc12_ops_data *next;
+	unsigned int bank;
+
 	if (!ops || role >= BC12_MAX_ROLE)
 		return -1;
 
-	g_bc12_ops_data[role].data = data;
-	g_bc12_ops_data[role].ops = ops;
-
+	mutex_lock(&bc12_ops_lock);
+	bank = bc12_bank[role] ^ 1;
+	next = &g_bc12_ops_data[role][bank];
+	next->data = data;
+	next->ops = ops;
+	rcu_assign_pointer(bc12_active[role], next);
+	bc12_bank[role] = bank;
+	synchronize_srcu(&bc12_ops_srcu);
+	mutex_unlock(&bc12_ops_lock);
 	return 0;
 }
 EXPORT_SYMBOL(platform_bc12_class_ops_register);
 
+int platform_bc12_class_ops_unregister(unsigned int role,
+				       struct platform_bc12_class_ops *ops,
+				       void *data)
+{
+	struct platform_class_bc12_ops_data *old;
+	int ret = 0;
+
+	if (role >= BC12_MAX_ROLE)
+		return -EINVAL;
+
+	mutex_lock(&bc12_ops_lock);
+	old = rcu_dereference_protected(bc12_active[role],
+					lockdep_is_held(&bc12_ops_lock));
+	if (!old || old->ops != ops || old->data != data) {
+		ret = -ENOENT;
+		goto out;
+	}
+	rcu_assign_pointer(bc12_active[role], NULL);
+	synchronize_srcu(&bc12_ops_srcu);
+out:
+	mutex_unlock(&bc12_ops_lock);
+	return ret;
+}
+EXPORT_SYMBOL(platform_bc12_class_ops_unregister);
+
+/* Caller keeps bc12_ops_srcu held across the provider callback. */
 static struct platform_class_bc12_ops_data *
 platform_class_bc12_get_ops_data(unsigned int role)
 {
 	if (role >= BC12_MAX_ROLE)
 		return NULL;
 
-	return &g_bc12_ops_data[role];
+	return srcu_dereference(bc12_active[role], &bc12_ops_srcu);
 }
 
 static int platform_class_bc12_ops_det_en(unsigned int role, int en)
 {
-	struct platform_class_bc12_ops_data *temp_data =
-		platform_class_bc12_get_ops_data(role);
+	struct platform_class_bc12_ops_data *temp_data;
+	int idx, ret = -1;
 
-	if (!temp_data || !temp_data->ops || !temp_data->ops->bc12_det_en)
-		return -1;
-
-	return temp_data->ops->bc12_det_en(en, temp_data->data);
+	idx = srcu_read_lock(&bc12_ops_srcu);
+	temp_data = platform_class_bc12_get_ops_data(role);
+	if (temp_data && temp_data->ops && temp_data->ops->bc12_det_en)
+		ret = temp_data->ops->bc12_det_en(en, temp_data->data);
+	srcu_read_unlock(&bc12_ops_srcu, idx);
+	return ret;
 }
 
 static int platform_class_bc12_ops_get_chg_type(unsigned int role, int *value)
 {
-	struct platform_class_bc12_ops_data *temp_data =
-		platform_class_bc12_get_ops_data(role);
+	struct platform_class_bc12_ops_data *temp_data;
+	int idx, ret = -1;
 
-	if (!temp_data || !temp_data->ops || !temp_data->ops->get_charge_type)
-		return -1;
-
-	return temp_data->ops->get_charge_type(value, temp_data->data);
+	idx = srcu_read_lock(&bc12_ops_srcu);
+	temp_data = platform_class_bc12_get_ops_data(role);
+	if (temp_data && temp_data->ops && temp_data->ops->get_charge_type)
+		ret = temp_data->ops->get_charge_type(value, temp_data->data);
+	srcu_read_unlock(&bc12_ops_srcu, idx);
+	return ret;
 }
 
 static unsigned int
@@ -151,6 +199,7 @@ static struct adapter_protocol_class_ops g_bc12_ops = {
 static int platform_class_bc12_probe(struct platform_device *pdev)
 {
 	struct platform_class_bc12_info *platform_class_bc12;
+	int ret;
 
 	platform_class_bc12 = devm_kzalloc(
 		&pdev->dev, sizeof(*platform_class_bc12), GFP_KERNEL);
@@ -159,8 +208,10 @@ static int platform_class_bc12_probe(struct platform_device *pdev)
 
 	platform_class_bc12->dev = &pdev->dev;
 	platform_class_bc12_parse_dt(platform_class_bc12);
-	(void)protocol_class_register_ops(ADAPTER_PROTOCOL_BC12, &g_bc12_ops,
+	ret = protocol_class_register_ops(ADAPTER_PROTOCOL_BC12, &g_bc12_ops,
 					  platform_class_bc12);
+	if (ret)
+		return ret;
 
 	platform_set_drvdata(pdev, platform_class_bc12);
 	mca_log_err("probe ok\n");
@@ -169,6 +220,8 @@ static int platform_class_bc12_probe(struct platform_device *pdev)
 
 static int platform_class_bc12_remove(struct platform_device *pdev)
 {
+	protocol_class_unregister_ops(ADAPTER_PROTOCOL_BC12, &g_bc12_ops,
+				      platform_get_drvdata(pdev));
 	return 0;
 }
 

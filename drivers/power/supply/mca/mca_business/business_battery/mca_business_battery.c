@@ -43,8 +43,6 @@
 #define MCA_LOG_TAG "mca_business_battery"
 #endif
 
-static struct business_battery *g_mca_business_battery;
-
 /*
 static void battery_event_process_work(struct work_struct *work)
 {
@@ -127,7 +125,6 @@ static int business_battery_probe(struct platform_device *pdev)
 		goto error;
 	}
 
-	g_mca_business_battery = battery;
 	// business_battery_sysfs_create_files();
 
 	mca_log_err("probe ok");
@@ -136,15 +133,18 @@ static int business_battery_probe(struct platform_device *pdev)
 
 error:
 	business_battery_psy_deinit(battery->batt_psy_info);
+	platform_set_drvdata(pdev, NULL);
 	return rc;
 }
 
 static int business_battery_remove(struct platform_device *pdev)
 {
-	//struct business_battery *battery = platform_get_drvdata(pdev);
+	struct business_battery *battery = platform_get_drvdata(pdev);
 
-	//cancel_work_sync(&battery->event_process_work);
-
+	mca_event_block_notify_unregister(MCA_EVENT_TYPE_BATTERY_INFO,
+					  &battery->batt_info_nb);
+	business_battery_psy_deinit(battery->batt_psy_info);
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

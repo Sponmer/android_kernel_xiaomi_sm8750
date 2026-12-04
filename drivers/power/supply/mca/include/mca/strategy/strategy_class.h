@@ -44,6 +44,9 @@ enum strategy_status_type {
 	STRATEGY_STATUS_TYPE_FG_FIRST_TERM,
 	STRATEGY_STATUS_TYPE_QC_TERM_CURR,
 	STRATEGY_STATUS_TYPE_QC_TERM_VOLT,
+	STRATEGY_STATUS_TYPE_SUPPORT_PPS_100W = 27,
+	STRATEGY_STATUS_TYPE_JEITA_VFLOAT,
+	STRATEGY_STATUS_TYPE_QC_DROP_FLOAT_VOLT_DONE = 32,
 };
 
 enum adp_icon_type {
@@ -94,9 +97,16 @@ typedef int (*mca_strategy_set_config)(int config, int value, void *data);
 int mca_get_wls_charger_thermal_remove(bool *wls_thermal_remove);
 int mca_set_wls_charger_thermal_remove(bool wls_thermal_remove);
 
+bool mca_strategy_is_support_pps_100w(void);
 int mca_strategy_func_get_status(int type, int status, void *value);
 int mca_strategy_func_process(unsigned int type, int event, int value);
 int mca_strategy_func_set_config(int type, int config, int value);
+/*
+ * Registration and unregistration may sleep. Call them outside strategy
+ * callbacks and without holding locks needed by those callbacks. Unregister
+ * drains calls already in progress; data must match the registered owner.
+ */
+int mca_strategy_ops_unregister(unsigned int type, void *data);
 int mca_strategy_ops_register(unsigned int type, mca_strategy_func func,
 			      mca_strategy_get_status get_func,
 			      mca_strategy_set_config set_config, void *data);

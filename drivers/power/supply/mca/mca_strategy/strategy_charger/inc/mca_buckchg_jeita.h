@@ -20,6 +20,7 @@
 #define __MCA_BUCKCHG_JEITA_H__
 
 #include <mca/smartchg/smart_chg_class.h>
+#include <linux/spinlock.h>
 
 #define MCA_BUCKCHG_JEITA_INIT_VOTER_INTERVAL 1000
 #define MCA_BUCKCHG_JEITA_UPDATE_FAST_INTERVAL 5000
@@ -81,6 +82,10 @@ struct mca_buckchg_jeita_proc_data {
 	int cur_jeita_index;
 	int temp_hys_en;
 	int max_chg_curr;
+	int last_fastcharge_mode;
+	int last_chg_curr;
+	bool runswocp;
+	int over_curr_count;
 };
 
 struct mca_buck_jeita_smartchg_data {
@@ -91,6 +96,11 @@ struct mca_buck_jeita_smartchg_data {
 struct mca_buckchg_jeita_dev {
 	struct mca_baa_guard baa_guard;
 	struct device *dev;
+	/* Serializes stopping with monitor-work queue production. */
+	spinlock_t work_lock;
+	bool stopping;
+	bool strategy_registered;
+	bool smart_registered;
 	int online;
 	int voter_ok;
 	int dtpt_status;

@@ -98,6 +98,8 @@ struct platform_class_buckchg_ops {
 	int (*set_too_hot_limit)(void *data, int);
 };
 
+/* Callbacks must not recursively invoke the buck charger class. */
+int platform_class_buckchg_ops_unregister(unsigned int role, void *data);
 int platform_class_buckchg_ops_register(unsigned int role, void *data,
 					struct platform_class_buckchg_ops *ops);
 int platform_class_buckchg_ops_enable_hvdcp(unsigned int role, int en);
