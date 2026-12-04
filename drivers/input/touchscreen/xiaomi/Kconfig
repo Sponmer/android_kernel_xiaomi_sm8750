@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+source "drivers/input/touchscreen/xiaomi/xiaomi/Kconfig"
+source "drivers/input/touchscreen/xiaomi/o2/Kconfig"
+
+config TOUCHSCREEN_GOODIX_BRL_9916K
+	tristate "Xiaomi Goodix 9916K touchscreen"
+	depends on SPI && I2C && TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	help
+	  Enable the Goodix 9916K touchscreen implementation from warsaw-w-oss.
+	  Select the controller used by the board in the kernel configuration.
