@@ -1,0 +1,6 @@
+config CETC_RSMC
+	tristate "BDs SMS device"
+    depends on SPI
+    default n
+    help
+	  BeiDou short packet kernel driver, used to adapt to the short packet chip.
