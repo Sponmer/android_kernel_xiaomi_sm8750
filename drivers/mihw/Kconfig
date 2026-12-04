@@ -1,0 +1,30 @@
+menuconfig MIHW
+	bool "Xiaomi performance helpers"
+	default n
+
+if MIHW
+
+config CFS_BANDWIDTH_MI
+	tristate "cfs bandwidth by xiaomi"
+	default n
+
+config MI_PERFMGR
+	tristate "Frame Energy Aware Scheduling"
+	depends on QCOM_DCVS
+	help
+	  More power saving while meeting performance
+
+config MI_SPEED_TOUCH
+	tristate "mi speed touch"
+	depends on MIHW && BROKEN
+	help
+	  The case is used to monitor speed touch
+
+config MI_DCVS_ARBI
+        tristate "mi dcvs arbi"
+        depends on QCOM_AOSS_QMP
+        default n
+        help
+          The case is used to manager multi voter clients of dcvs
+
+endif
