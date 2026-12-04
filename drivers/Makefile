@@ -199,3 +199,13 @@ obj-$(CONFIG_DRM_ACCEL)		+= accel/
 obj-$(CONFIG_CDX_BUS)		+= cdx/
 
 obj-$(CONFIG_S390)		+= s390/
+
+obj-y				+= xiaomi/
+
+obj-$(CONFIG_CETC_RSMC) += rsmc/
+
+obj-$(CONFIG_FM_NTAG_I2C) += ntag/
+
+obj-$(CONFIG_MI_RT_MONITOR) += sandbox/
+
+obj-$(CONFIG_MIHW) += mihw/

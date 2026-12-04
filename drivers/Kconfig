@@ -243,4 +243,14 @@ source "drivers/hte/Kconfig"
 
 source "drivers/cdx/Kconfig"
 
+source "drivers/xiaomi/Kconfig"
+
 endmenu
+
+source "drivers/rsmc/Kconfig"
+
+source "drivers/ntag/Kconfig"
+
+source "drivers/sandbox/Kconfig"
+
+source "drivers/mihw/Kconfig"
