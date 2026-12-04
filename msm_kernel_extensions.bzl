@@ -1,5 +1,5 @@
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
-load("//vendor/qcom/kernel/arch/arm64/boot/dts/vendor:qcom/platform_map.bzl", _get_dtb_list = "get_dtb_list", _get_dtbo_list = "get_dtbo_list")
+load("//kernel/xiaomi/sm8750/arch/arm64/boot/dts/vendor:qcom/platform_map.bzl", _get_dtb_list = "get_dtb_list", _get_dtbo_list = "get_dtbo_list")
 
 def define_top_level_rules():
     for skippable in ["abl", "dtc", "abi"]:
@@ -25,13 +25,24 @@ def get_build_config_fragments(target):
     return []
 
 def get_dtb_list(target):
+    if target == "sun":
+        return [
+            "sun.dtb",
+            "sun-v2.dtb",
+            "sun-tp.dtb",
+            "sun-tp-v2.dtb",
+            "sunp.dtb",
+            "sunp-v2.dtb",
+            "sunp-tp.dtb",
+            "sunp-tp-v2.dtb",
+        ]
     return _get_dtb_list(target)
 
 def get_dtbo_list(target):
     return _get_dtbo_list(target)
 
 def get_dtstree(target):
-    return "//vendor/qcom/kernel/arch/arm64/boot/dts/vendor:msm_dt"
+    return "//kernel/xiaomi/sm8750/arch/arm64/boot/dts/vendor:msm_dt"
 
 def get_vendor_ramdisk_binaries(target, flavor = None):
     return None

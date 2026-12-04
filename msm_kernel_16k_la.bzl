@@ -46,7 +46,7 @@ def _define_build_config(
 
     gen_config_command = """
       cat << 'EOF' > "$@"
-KERNEL_DIR="vendor/qcom/kernel"
+KERNEL_DIR="kernel/xiaomi/sm8750"
 VARIANTS=(%s)
 MSM_ARCH=%s
 VARIANT=%s
@@ -431,7 +431,8 @@ def define_msm_16k_la(
         variant,
         in_tree_module_list,
         kmi_enforced = True,
-        boot_image_opts = boot_image_opts()):
+        boot_image_opts = boot_image_opts(),
+        device = None):
     """Top-level kernel build definition macro for an MSM platform
 
     Args:
@@ -453,17 +454,17 @@ def define_msm_16k_la(
     target = msm_target.replace("_", "-") + "16k" + "_" + variant.replace("_", "-")
 
     if variant == "consolidate":
-        base_kernel = "//vendor/qcom/kernel:kernel_aarch64_consolidate_16k"
+        base_kernel = "//kernel/xiaomi/sm8750:kernel_aarch64_consolidate_16k"
         define_abi_targets = False
     else:
-        base_kernel = "//vendor/qcom/kernel:kernel_aarch64_16k"
+        base_kernel = "//kernel/xiaomi/sm8750:kernel_aarch64_16k"
         define_abi_targets = True
 
-    dtb_list = get_dtb_list(msm_target)
-    dtbo_list = get_dtbo_list(msm_target)
+    dtb_list = device.dtb_list if device != None else get_dtb_list(msm_target)
+    dtbo_list = device.dtbo_list if device != None else get_dtbo_list(msm_target)
     dtstree = get_dtstree(msm_target)
     vendor_ramdisk_binaries = get_16K_vendor_ramdisk_binaries(target)
-    build_config_fragments = get_build_config_fragments(msm_target)
+    build_config_fragments = device.build_config_fragments if device != None else get_build_config_fragments(msm_target)
 
     _define_build_config(
         msm_target,

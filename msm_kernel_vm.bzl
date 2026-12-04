@@ -66,7 +66,7 @@ def _define_build_config(
 
     gen_config_command = """
       cat << 'EOF' > "$@"
-KERNEL_DIR="vendor/qcom/kernel"
+KERNEL_DIR="kernel/xiaomi/sm8750"
 VARIANTS=(%s)
 MSM_ARCH=%s
 VARIANT=%s

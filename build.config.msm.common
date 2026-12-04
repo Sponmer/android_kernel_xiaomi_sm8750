@@ -150,7 +150,9 @@ function apply_defconfig_fragment() {
 
 ################################################################################
 ## DLKMs
-if [ -e "${KERNEL_DIR}/modules.list.${CONFIG_TARGET}" ]; then
+if [ -n "${MSM_TARGET}" ] && [ -e "${KERNEL_DIR}/modules.list.msm.${MSM_TARGET}" ]; then
+  MODULES_LIST=${KERNEL_DIR}/modules.list.msm.${MSM_TARGET}
+elif [ -e "${KERNEL_DIR}/modules.list.${CONFIG_TARGET}" ]; then
   MODULES_LIST=${KERNEL_DIR}/modules.list.${CONFIG_TARGET}
 fi
 if [ -e "${KERNEL_DIR}/modules.blocklist.${CONFIG_TARGET}" ]; then

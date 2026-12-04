@@ -1,3 +1,5 @@
+load(":modules.bzl", "get_gki_modules_list", "get_kunit_modules_list")
+load(":xiaomi_sm8750_common.bzl", "get_external_module_targets")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load(
     ":msm_kernel_extensions.bzl",
@@ -48,7 +50,7 @@ def _define_build_config(
 
     gen_config_command = """
       cat << 'EOF' > "$@"
-KERNEL_DIR="vendor/qcom/kernel"
+KERNEL_DIR="kernel/xiaomi/sm8750"
 VARIANTS=(%s)
 MSM_ARCH=%s
 VARIANT=%s
@@ -140,7 +142,8 @@ def _define_kernel_build(
         dtbo_list,
         dtstree,
         define_abi_targets,
-        kmi_enforced):
+        kmi_enforced,
+        external_module_targets = []):
     """Creates a `kernel_build` and other associated definitions
 
     This is where the main kernel build target is created (e.g. `//msm-kernel:kalama_gki`).
@@ -156,6 +159,8 @@ def _define_kernel_build(
       kmi_enforced: boolean determining if the KMI contract should be enforced
     """
     out_list = [".config", "Module.symvers"]
+    if msm_target == "sun":
+        out_list += ["Image", "System.map", "vmlinux"]
     if dtb_list:
         out_list += dtb_list
     if dtbo_list:
@@ -164,11 +169,16 @@ def _define_kernel_build(
     kernel_build(
         name = target,
         module_outs = in_tree_module_list,
+        module_implicit_outs = [module for module in get_gki_modules_list("arm64") + get_kunit_modules_list("arm64") if module not in in_tree_module_list] if msm_target == "sun" else [],
         outs = out_list,
+        implicit_outs = ["scripts/sign-file", "certs/signing_key.pem", "certs/signing_key.x509"] if msm_target == "sun" else [],
         build_config = ":{}_build_config".format(target),
         dtstree = dtstree,
         page_size = "4k",
-        base_kernel = base_kernel,
+        base_kernel = None if msm_target == "sun" else base_kernel,
+        defconfig_fragments = ["sun_full.config"] if msm_target == "sun" else [],
+        ddk_module_defconfig_fragments = ["sun_external.config"] if msm_target == "sun" else [],
+        make_goals = ["Image", "modules", "dtbs"] if msm_target == "sun" else None,
         kmi_symbol_list = "android/abi_gki_aarch64_qcom" if define_abi_targets else None,
         additional_kmi_symbol_lists = ["{}_all_kmi_symbol_lists".format(base_kernel)] if define_abi_targets else None,
         collect_unstripped_modules = define_abi_targets,
@@ -180,7 +190,9 @@ def _define_kernel_build(
         kernel_abi(
             name = "{}_abi".format(target),
             kernel_build = ":{}".format(target),
+            kernel_modules = external_module_targets,
             define_abi_targets = True,
+            enable_add_vmlinux = msm_target != "sun",
             kmi_enforced = kmi_enforced,
             module_grouping = False,
             kmi_symbol_list_add_only = True,
@@ -190,6 +202,7 @@ def _define_kernel_build(
     kernel_modules_install(
         name = "{}_modules_install".format(target),
         kernel_build = ":{}".format(target),
+        kernel_modules = external_module_targets,
     )
 
     merged_kernel_uapi_headers(
@@ -217,7 +230,9 @@ def _define_image_build(
         boot_image_outs = None,
         dtbo_list = [],
         vendor_ramdisk_binaries = None,
-        in_tree_module_list = []):
+        in_tree_module_list = [],
+        external_module_targets = [],
+        modules_list = None):
     """Creates a `kernel_images` target which will generate bootable device images
 
     Args:
@@ -239,13 +254,18 @@ def _define_image_build(
     # Generate the vendor_dlkm list
     native.genrule(
         name = "{}_vendor_dlkm_modules_list_generated".format(target),
-        srcs = [],
+        srcs = external_module_targets,
         outs = ["modules.list.vendor_dlkm.{}".format(target)],
         cmd_bash = """
           touch "$@"
           for module in {mod_list}; do
             basename "$$module" >> "$@"
           done
+          for module in $(SRCS); do
+            case "$$module" in *.ko) basename "$$module" >> "$@";; esac
+          done
+          awk '!seen[$$0]++' "$@" > "$@.tmp"
+          mv "$@.tmp" "$@"
         """.format(mod_list = " ".join(in_tree_module_list)),
     )
 
@@ -253,7 +273,7 @@ def _define_image_build(
         name = "{}_images".format(target),
         kernel_modules_install = ":{}_modules_install".format(target),
         kernel_build = ":{}".format(target),
-        base_kernel_images = "{}_images".format(base_kernel),
+        base_kernel_images = None if msm_target == "sun" else "{}_images".format(base_kernel),
         build_boot = build_boot,
         build_dtbo = build_dtbo,
         build_initramfs = build_initramfs,
@@ -261,7 +281,8 @@ def _define_image_build(
         build_vendor_kernel_boot = build_vendor_kernel_boot,
         build_vendor_dlkm = build_vendor_dlkm,
         build_system_dlkm = build_system_dlkm,
-        modules_list = "modules.list.msm.{}".format(msm_target),
+        build_system_dlkm_flatten = msm_target == "sun",
+        modules_list = modules_list or "modules.list.msm.{}".format(msm_target),
         system_dlkm_modules_list = "android/gki_system_dlkm_modules",
         vendor_dlkm_modules_list = ":{}_vendor_dlkm_modules_list_generated".format(target),
         system_dlkm_modules_blocklist = "modules.systemdlkm_blocklist.msm.{}".format(msm_target),
@@ -271,7 +292,7 @@ def _define_image_build(
         boot_image_outs = boot_image_outs,
         system_dlkm_fs_types = ["ext4"],
         deps = [
-            "modules.list.msm.{}".format(msm_target),
+            modules_list or "modules.list.msm.{}".format(msm_target),
             "modules.vendor_blocklist.msm.{}".format(msm_target),
             "modules.systemdlkm_blocklist.msm.{}".format(msm_target),
             "android/gki_system_dlkm_modules",
@@ -296,7 +317,7 @@ def _define_image_build(
 
     native.filegroup(
         name = "{}_system_dlkm_image_file".format(target),
-        srcs = ["{}_images".format(base_kernel)],
+        srcs = [":{}_images".format(target)] if msm_target == "sun" else ["{}_images".format(base_kernel)],
         output_group = "system_dlkm.flatten.ext4.img",
     )
 
@@ -341,9 +362,9 @@ def _define_kernel_dist(
 
     dist_dir = get_out_dir(msm_target, variant) + "/dist"
 
-    msm_dist_targets = [base_kernel]
+    msm_dist_targets = [] if msm_target == "sun" else [base_kernel]
 
-    if define_abi_targets:
+    if define_abi_targets and msm_target != "sun":
         msm_dist_targets.append("{}_gki_artifacts".format(base_kernel))
 
     native.genrule(
@@ -358,17 +379,24 @@ def _define_kernel_dist(
 
     msm_dist_targets.extend([
         # do not sort
-        "{}_images_system_dlkm_image".format(base_kernel),
-        "{}_headers".format(base_kernel),
+        ":{}_headers".format(target) if msm_target == "sun" else "{}_images_system_dlkm_image".format(base_kernel),
+        ":{}_modules_install".format(target) if msm_target == "sun" else "{}_headers".format(base_kernel),
         ":{}".format(target),
         ":{}_images".format(target),
-        ":{}_super_image".format(target),
-        ":{}_unsparsed_image".format(target),
         ":{}_merged_kernel_uapi_headers".format(target),
         ":{}_build_config".format(target),
-        "{}_avb_sign_boot_image".format(target),
         ":{}_system_dlkm_module_blocklist".format(target),
     ])
+
+    if msm_target == "sun":
+        # AOSPA packages and signs boot.img from the locally built Image.
+        msm_dist_targets.append(":" + target + "_dt_manifest")
+    else:
+        msm_dist_targets.extend([
+            "{}_avb_sign_boot_image".format(target),
+            ":{}_super_image".format(target),
+            ":{}_unsparsed_image".format(target),
+        ])
 
     vendor_unprotected_dlkm = " ".join(get_unprotected_vendor_modules_list(msm_target))
     if vendor_unprotected_dlkm:
@@ -439,7 +467,8 @@ def define_msm_la(
         variant,
         in_tree_module_list,
         kmi_enforced = True,
-        boot_image_opts = boot_image_opts()):
+        boot_image_opts = boot_image_opts(),
+        device = None):
     """Top-level kernel build definition macro for an MSM platform
 
     Args:
@@ -462,17 +491,18 @@ def define_msm_la(
     target = msm_target.replace("_", "-") + "_" + variant.replace("_", "-")
 
     if variant == "consolidate":
-        base_kernel = "//vendor/qcom/kernel:kernel_aarch64_consolidate"
+        base_kernel = "//kernel/xiaomi/sm8750:kernel_aarch64_consolidate"
         define_abi_targets = False
     else:
-        base_kernel = "//vendor/qcom/kernel:kernel_aarch64"
+        base_kernel = "//kernel/xiaomi/sm8750:kernel_aarch64"
         define_abi_targets = True
 
-    dtb_list = get_dtb_list(msm_target)
-    dtbo_list = get_dtbo_list(msm_target)
+    dtb_list = device.dtb_list if device != None else get_dtb_list(msm_target)
+    dtbo_list = device.dtbo_list if device != None else get_dtbo_list(msm_target)
     dtstree = get_dtstree(msm_target)
     vendor_ramdisk_binaries = get_vendor_ramdisk_binaries(target)
-    build_config_fragments = get_build_config_fragments(msm_target)
+    build_config_fragments = device.build_config_fragments if device != None else get_build_config_fragments(msm_target)
+    external_module_targets = get_external_module_targets(variant, device.external_module_targets) if device != None else []
     vendor_dlkm_module_unprotected_list = get_unprotected_vendor_modules_list(msm_target)
 
     vendor_unprotected_dlkm = " ".join(vendor_dlkm_module_unprotected_list)
@@ -503,6 +533,7 @@ def define_msm_la(
         dtstree,
         define_abi_targets,
         kmi_enforced,
+        external_module_targets,
     )
 
     _define_image_build(
@@ -512,15 +543,28 @@ def define_msm_la(
         # When building a GKI target, we take the kernel and boot.img directly from
         # common, so no need to build here.
         build_boot = False if define_abi_targets else True,
-        build_dtbo = True if dtbo_list else False,
+        build_dtbo = bool(dtbo_list) and msm_target != "sun",
         build_initramfs = True,
-        build_vendor_boot = True if dtbo_list else False,
-        dtbo_list = dtbo_list,
+        build_system_dlkm = msm_target == "sun",
+        build_vendor_boot = bool(dtbo_list) and msm_target != "sun",
+        dtbo_list = [] if msm_target == "sun" else dtbo_list,
         vendor_ramdisk_binaries = vendor_ramdisk_binaries,
         boot_image_opts = boot_image_opts,
         boot_image_outs = None if dtb_list else ["boot.img", "init_boot.img"],
         in_tree_module_list = in_tree_module_list,
+        external_module_targets = external_module_targets,
+        modules_list = device.modules_list if device != None else None,
     )
+
+    if msm_target == "sun":
+        write_file(
+            name = target + "_dt_manifest",
+            out = target + "/devicetree-manifest.json",
+            content = [json.encode({
+                "base": dtb_list + [name for name in dtbo_list if "/" not in name],
+                "techpack": [name for name in dtbo_list if "/" in name],
+            })],
+        )
 
     _define_kernel_dist(
         target,

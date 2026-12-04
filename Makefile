@@ -1151,6 +1151,7 @@ ext-mod-dirs := \
 	$(ext-mod-dir)/qcom/opensource/dataipa/drivers/platform/msm \
 	$(ext-mod-dir)/qcom/opensource/$(QCOM_DISPLAY_DRIVERS_DIR) \
 	$(ext-mod-dir)/qcom/opensource/touch-drivers \
+	$(ext-mod-dir)/st/opensource/driver \
  	$(ext-mod-dir)/qcom/opensource/mm-sys-kernel/ubwcp \
  	$(ext-mod-dir)/qcom/opensource/securemsm-kernel/smmu-proxy \
 	$(ext-mod-dir)/qcom/opensource/video-kernel \

@@ -48,7 +48,7 @@ def _define_build_config(
     earlycon_param = "earlycon" + earlycon_param
     gen_config_command = """
       cat << 'EOF' > "$@"
-KERNEL_DIR="vendor/qcom/kernel"
+KERNEL_DIR="kernel/xiaomi/sm8750"
 VARIANTS=(%s)
 MSM_ARCH=%s
 VARIANT=%s
@@ -150,7 +150,7 @@ def _define_kernel_build(
 
     kernel_build(
         name = target,
-        module_outs = in_tree_module_list,
+        module_outs = {module: True for module in in_tree_module_list}.keys(),
         outs = out_list,
         build_config = ":{}_build_config".format(target),
         dtstree = dtstree,

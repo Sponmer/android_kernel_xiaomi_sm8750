@@ -17,13 +17,17 @@
 ### build/kernel/kleaf/bazel.WORKSPACE contents ###
 load("//build/kernel/kleaf:workspace.bzl", "define_kleaf_workspace")
 
-define_kleaf_workspace()
+define_kleaf_workspace(common_kernel_package = "//kernel/xiaomi/sm8750")
 
 # Optional epilog for analysis testing.
 load("//build/kernel/kleaf:workspace_epilog.bzl", "define_kleaf_workspace_epilog")
 define_kleaf_workspace_epilog()
 
 ### Qualcomm customizations ###
+load("//kernel/xiaomi/sm8750:xiaomi_sm8750_repo.bzl", "xiaomi_sm8750_device_repo")
+
+xiaomi_sm8750_device_repo(name = "xiaomi_sm8750_device")
+
 new_local_repository(
     name = "dtc",
     path = "external/dtc",

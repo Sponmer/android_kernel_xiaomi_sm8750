@@ -5,7 +5,7 @@ load(":target_variants.bzl", "la_variants")
 
 target_name = "sun"
 
-def define_sun():
+def define_sun(device = None):
     _sun_in_tree_modules = [
         # keep sorted
         "arch/arm64/gunyah/gh_arm_drv.ko",
@@ -41,8 +41,8 @@ def define_sun():
         "drivers/clk/qcom/tcsrcc-tuna.ko",
         "drivers/clk/qcom/videocc-sun.ko",
         "drivers/clk/qcom/videocc-tuna.ko",
-        "drivers/cpufreq/qcom-cpufreq-hw.ko",
         "drivers/cpufreq/qcom-cpufreq-hw-debug.ko",
+        "drivers/cpufreq/qcom-cpufreq-hw.ko",
         "drivers/cpufreq/qcom-cpufreq-thermal.ko",
         "drivers/cpuidle/governors/qcom_lpm.ko",
         "drivers/crypto/qcom-rng.ko",
@@ -53,6 +53,7 @@ def define_sun():
         "drivers/dma/qcom/msm_gpi.ko",
         "drivers/edac/qcom_edac.ko",
         "drivers/firmware/arm_scmi/qcom_scmi_vendor.ko",
+        "drivers/firmware/cirrus/cs_dsp.ko",
         "drivers/firmware/qcom-scm.ko",
         "drivers/firmware/qcom/si_core/mem_object.ko",
         "drivers/firmware/qcom/si_core/si_core_module.ko",
@@ -63,7 +64,6 @@ def define_sun():
         "drivers/hwmon/hwmon.ko",
         "drivers/hwmon/qti_amoled_ecm.ko",
         "drivers/hwspinlock/qcom_hwspinlock.ko",
-        "drivers/hwtracing/coresight/coresight.ko",
         "drivers/hwtracing/coresight/coresight-csr.ko",
         "drivers/hwtracing/coresight/coresight-cti.ko",
         "drivers/hwtracing/coresight/coresight-dummy.ko",
@@ -73,12 +73,13 @@ def define_sun():
         "drivers/hwtracing/coresight/coresight-replicator.ko",
         "drivers/hwtracing/coresight/coresight-stm.ko",
         "drivers/hwtracing/coresight/coresight-tgu.ko",
-        "drivers/hwtracing/coresight/coresight-tmc.ko",
         "drivers/hwtracing/coresight/coresight-tmc-sec.ko",
+        "drivers/hwtracing/coresight/coresight-tmc.ko",
         "drivers/hwtracing/coresight/coresight-tpda.ko",
         "drivers/hwtracing/coresight/coresight-tpdm.ko",
         "drivers/hwtracing/coresight/coresight-trace-noc.ko",
         "drivers/hwtracing/coresight/coresight-uetm.ko",
+        "drivers/hwtracing/coresight/coresight.ko",
         "drivers/hwtracing/stm/stm_console.ko",
         "drivers/hwtracing/stm/stm_core.ko",
         "drivers/hwtracing/stm/stm_ftrace.ko",
@@ -120,10 +121,10 @@ def define_sun():
         "drivers/nvmem/nvmem_qfprom.ko",
         "drivers/pci/controller/pci-msm-drv.ko",
         "drivers/perf/qcom_llcc_pmu.ko",
-        "drivers/phy/qualcomm/phy-qcom-ufs.ko",
         "drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-niobe.ko",
         "drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-sun.ko",
         "drivers/phy/qualcomm/phy-qcom-ufs-qrbtc-sdm845.ko",
+        "drivers/phy/qualcomm/phy-qcom-ufs.ko",
         "drivers/pinctrl/qcom/pinctrl-kera.ko",
         "drivers/pinctrl/qcom/pinctrl-msm.ko",
         "drivers/pinctrl/qcom/pinctrl-spmi-gpio.ko",
@@ -245,8 +246,8 @@ def define_sun():
         "drivers/soc/qcom/wcd_usbss_i2c.ko",
         "drivers/spi/q2spi-geni.ko",
         "drivers/spi/spi-msm-geni.ko",
-        "drivers/spmi/spmi-pmic-arb.ko",
         "drivers/spmi/spmi-pmic-arb-debug.ko",
+        "drivers/spmi/spmi-pmic-arb.ko",
         "drivers/thermal/qcom/bcl_pmic5.ko",
         "drivers/thermal/qcom/bcl_soc.ko",
         "drivers/thermal/qcom/cpu_hotplug.ko",
@@ -282,8 +283,8 @@ def define_sun():
         "drivers/usb/phy/phy-qcom-emu.ko",
         "drivers/usb/redriver/nb7vpq904m.ko",
         "drivers/usb/redriver/redriver.ko",
-        "drivers/usb/repeater/repeater.ko",
         "drivers/usb/repeater/repeater-qti-pmic-eusb2.ko",
+        "drivers/usb/repeater/repeater.ko",
         "drivers/usb/typec/ucsi/ucsi_qti_glink.ko",
         "drivers/virt/gunyah/gh_ctrl.ko",
         "drivers/virt/gunyah/gh_dbl.ko",
@@ -299,11 +300,11 @@ def define_sun():
         "kernel/sched/walt/sched-walt.ko",
         "kernel/trace/qcom_ipc_logging.ko",
         "net/mac80211/mac80211.ko",
-        "net/qrtr/qrtr.ko",
         "net/qrtr/qrtr-gunyah.ko",
         "net/qrtr/qrtr-mhi.ko",
         "net/qrtr/qrtr-smd.ko",
         "net/qrtr/qrtr-tun.ko",
+        "net/qrtr/qrtr.ko",
         "net/wireless/cfg80211.ko",
         "sound/soc/codecs/snd-soc-hdmi-codec.ko",
         "sound/usb/snd-usb-audio-qmi.ko",
@@ -324,9 +325,8 @@ def define_sun():
         "lib/test_user_copy.ko",
     ]
 
-    kernel_vendor_cmdline_extras = ["bootconfig"]
-
     for variant in la_variants:
+        kernel_vendor_cmdline_extras = ["bootconfig"]
         board_kernel_cmdline_extras = []
         board_bootconfig_extras = []
 
@@ -352,10 +352,25 @@ def define_sun():
             kernel_vendor_cmdline_extras += ["nosoftlockup console=ttynull qcom_geni_serial.con_enabled=0"]
             board_bootconfig_extras += ["androidboot.serialconsole=0"]
 
+        if device != None:
+            base_modules = [
+                module
+                for module in mod_list
+                if module not in device.excluded_in_tree_modules
+            ]
+            base_set = {module: True for module in base_modules}
+            extra_modules = [
+                module
+                for module in device.in_tree_modules
+                if module not in base_set
+            ]
+            mod_list = sorted(base_modules + extra_modules)
+
         define_msm_la(
             msm_target = target_name,
             variant = variant,
             in_tree_module_list = mod_list,
+            device = device,
             boot_image_opts = boot_image_opts(
                 kernel_vendor_cmdline_extras = kernel_vendor_cmdline_extras,
                 board_kernel_cmdline_extras = board_kernel_cmdline_extras,
@@ -367,6 +382,7 @@ def define_sun():
             msm_target = target_name,
             variant = variant,
             in_tree_module_list = mod_list,
+            device = device,
             boot_image_opts = boot_image_opts(
                 kernel_vendor_cmdline_extras = kernel_vendor_cmdline_extras,
                 board_kernel_cmdline_extras = board_kernel_cmdline_extras,
