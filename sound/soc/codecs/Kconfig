@@ -335,6 +335,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_WSA883X
 	imply SND_SOC_WSA884X
 	imply SND_SOC_ZL38060
+	imply SND_SOC_CS40L26
 	help
 	  Normally ASoC codec drivers are only built if a machine driver which
 	  uses them is also built since they are only usable with a machine
@@ -740,6 +741,17 @@ config SND_SOC_CS35L41_I2C
 	select SND_SOC_CS35L41_LIB
 	select SND_SOC_CS35L41
 	select REGMAP_I2C
+
+config SND_SOC_CS35L43
+	tristate "Cirrus Logic CS35L43 external codec"
+	depends on I2C
+	select REGMAP_I2C
+	select FW_CS_DSP
+	select SND_SOC_COMPRESS
+	help
+	  Enable the shared DSP and regmap dependencies for the Xiaomi
+	  CS35L43 I2C speaker amplifier. The codec itself is built as
+	  cs35l43_dlkm from qcom/opensource/audio-kernel.
 
 config SND_SOC_CS35L45
 	tristate
@@ -2404,5 +2416,9 @@ config SND_SOC_LPASS_TX_MACRO
 	select REGMAP_MMIO
 	select SND_SOC_LPASS_MACRO_COMMON
 	tristate "Qualcomm TX Macro in LPASS(Low Power Audio SubSystem)"
+
+config SND_SOC_CS40L26
+	tristate "Cirrus Logic CS40L26 Stub CODEC"
+	depends on INPUT_CS40L26_I2C || INPUT_CS40L26_SPI
 
 endmenu

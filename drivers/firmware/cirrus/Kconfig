@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 config FW_CS_DSP
-	tristate
+	tristate "Cirrus Logic CS_DSP support"
+	default n
+
+config CL_DSP
+	tristate "Cirrus Logic CL_DSP support"
 	default n
