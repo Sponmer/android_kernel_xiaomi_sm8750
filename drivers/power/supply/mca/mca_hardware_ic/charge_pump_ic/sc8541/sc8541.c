@@ -1,13 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * sc8541.c
+ *
+ * Southchip SC8541 charge-pump IC driver
+ *
+ * Copyright (c) 2023-2025 Xiaomi Technologies Co., Ltd.
+ */
+
 #include <linux/module.h>
+#include <linux/kernel.h>
 #include <linux/i2c.h>
+#include <linux/delay.h>
 #include <linux/gpio.h>
+#include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/interrupt.h>
-#include <linux/delay.h>
 #include <linux/mutex.h>
+#include <linux/pm_wakeup.h>
+#include <linux/ratelimit.h>
 #include <linux/workqueue.h>
-#include <linux/slab.h>
-#include <linux/err.h>
+#include <linux/version.h>
 
 #include <mca/platform/platform_cp_class.h>
 #include <mca/platform/platform_wireless_class.h>
@@ -16,99 +28,205 @@
 #include <mca/common/mca_parse_dts.h>
 #include <mca/common/mca_sysfs.h>
 #include <mca/common/mca_charge_mievent.h>
-#include "inc/sc8541_reg.h"
 
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "cp_sc8541"
 #endif
 
-#define SC8541_MAX_REG 0x42
-#define SC8541_DUMP_BUF_LEN 0x100
-#define SC8541_SET_OVPGATE_COUNT 10
-#define SC8541_INIT_RETRY 5
+/* SC8541 Register Map */
+#define SC8541_REG_00			0x00 /* VBAT_OVP */
+#define SC8541_REG_01			0x01 /* VBAT_OVP_ALM */
+#define SC8541_REG_02			0x02 /* IBAT_OCP */
+#define SC8541_REG_03			0x03 /* IBAT_OCP_ALM */
+#define SC8541_REG_05			0x05 /* IBUS_UCP / FORCE_VAC */
+#define SC8541_REG_06			0x06 /* VBUS_OVP */
+#define SC8541_REG_07			0x07 /* VBUS_OVP_ALM */
+#define SC8541_REG_08			0x08 /* IBUS_OCP */
+#define SC8541_REG_0A			0x0A /* PROTECTION */
+#define SC8541_REG_0B			0x0B /* CTRL1 */
+#define SC8541_REG_0C			0x0C /* CTRL2 */
+#define SC8541_REG_0D			0x0D /* CTRL3 */
+#define SC8541_REG_0E			0x0E /* VAC1_OVP / VAC2_OVP */
+#define SC8541_REG_0F			0x0F /* CHG_CTRL */
+#define SC8541_REG_10			0x10 /* WDT_CTRL */
+#define SC8541_REG_11			0x11 /* UCP_DEGLITCH / CTRL */
+#define SC8541_REG_12			0x12 /* VOUT_OVP */
+#define SC8541_REG_13			0x13 /* INT_STAT1 */
+#define SC8541_REG_14			0x14 /* INT_STAT2 */
+#define SC8541_REG_15			0x15 /* INT_STAT3 */
+#define SC8541_REG_16			0x16 /* INT_STAT4 */
+#define SC8541_REG_17			0x17 /* INT_STAT5 */
+#define SC8541_REG_18			0x18 /* INT_FLAG1 */
+#define SC8541_REG_19			0x19 /* INT_FLAG2 */
+#define SC8541_REG_1A			0x1A /* INT_FLAG3 */
+#define SC8541_REG_1B			0x1B /* INT_FLAG4 */
+#define SC8541_REG_1C			0x1C /* INT_FLAG5 */
+#define SC8541_REG_20			0x20 /* MISC_CTRL */
+#define SC8541_REG_21			0x21 /* VBUS_ERR_CTRL */
+#define SC8541_REG_22			0x22 /* DEVICE_ID */
+#define SC8541_REG_23			0x23 /* ADC_CTRL */
+#define SC8541_REG_24			0x24 /* ADC_FN_DIS */
+#define SC8541_REG_25			0x25 /* ADC_IBUS_H (base) */
+#define SC8541_REG_40			0x40 /* ACDRV_CTRL */
+#define SC8541_REG_41			0x41 /* REVCHG_CTRL */
 
-enum sc8541_role {
-	SC8541_ROLE_MASTER = 0,
-	SC8541_ROLE_SLAVE = 1,
+#define SC8541_DEVICE_ID		0x41
+#define SC8541_MAX_REG_COUNT		0x42
+#define SC8541_SET_OVPGATE_COUNT	10
+#define SC8541_INIT_RETRY_MAX		5
+
+/* ADC channels */
+enum sc8541_adc_channel {
+	ADC_IBUS = 0,
+	ADC_VBUS,
+	ADC_VAC1,
+	ADC_VAC2,
+	ADC_VOUT,
+	ADC_VBAT,
+	ADC_IBAT,
+	ADC_TSBUS,
+	ADC_TSBAT,
+	ADC_TDIE,
+	ADC_MAX_NUM,
+};
+
+/* Debugfs attributes */
+enum sc8541_debug_attr {
+	CP_DEBUG_PROP_ADDRESS = 0,
+	CP_DEBUG_PROP_COUNT,
+	CP_DEBUG_PROP_DATA,
+};
+
+struct sc8541_cfg {
+	int bat_ovp_th;
+	int bat_ovp_alarm_th;
+	int bus_ucp_fall_deglitch;
+	u32 bus_ovp_th[2];
+	u32 bus_ocp_th[2];
+	u32 usb_ovp_th[2];
 };
 
 struct sc8541_device {
 	struct device *dev;
 	struct i2c_client *client;
-	struct mutex i2c_rw_lock;
+	int part_no;
+
 	struct mutex data_lock;
+	struct mutex i2c_rw_lock;
 	struct mutex irq_complete;
+
+	bool irq_waiting;
+	bool resume_completed;
+	bool adc_accuracy;
+
+	int skip_writes;
+	int skip_reads;
+	int adc_enabled;
+
+	struct sc8541_cfg cfg;
+
+	int ic_role;
 	struct delayed_work irq_work;
 
-	int cp_role;
-	char log_tag[8];
 	int irq_gpio;
 	int irq;
-	int device_id;
-	int chip_vendor;
-
 	bool present;
-	bool support_wls;
-	bool i2c_disabled;
-	bool resume_pending;
-	int charging_active;
-	int acdrv_init_done;
-	int probe_done;
-	int ovpgate_enable;
-	int adc_scaled;
+	int chip_vendor;
+	char log_tag[8];
 
-	int bat_ovp;
-	int bat_ovp_alarm;
-	int bus_ovp[2];
-	int bus_ocp[2];
-	int usb_ovp[2];
 	int work_mode;
+	bool ovpgate_en;
+	int resume_flag;
+	bool support_wls;
 	bool support_multiple_cp;
-	int bus_ucp_fall_deglitch;
+	int ovpgate_auto_flag;
+	int probe_ok;
 	struct wakeup_source *quick_revchg_ws;
 };
 
-static const u32 sc8541_mode_table[] = { 0, 0, 1 };
-
-static const u8 sc8541_reg_list[] = {
-	SC8541_REG_05, SC8541_REG_0F, SC8541_REG_10, SC8541_REG_11,
-	SC8541_REG_12, SC8541_REG_13, SC8541_REG_14, SC8541_REG_15,
-	SC8541_REG_16, SC8541_REG_17, SC8541_REG_18, SC8541_REG_19,
-	SC8541_REG_1A, SC8541_REG_1B, SC8541_REG_1C, SC8541_REG_27,
-	SC8541_REG_28, SC8541_REG_2D, SC8541_REG_2E, SC8541_REG_40,
+static const u32 sc8541_reg_list[] = {
+	0x05, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+	0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x21,
+	0x27, 0x28, 0x2d, 0x2e, 0x40, 0x37, 0x38,
 };
 
-static int __sc8541_read_byte(struct sc8541_device *sc, u8 reg, u8 *val)
-{
-	s32 ret = i2c_smbus_read_byte_data(sc->client, reg);
+/* ---------- I2C helpers ---------- */
 
+static int __sc8541_read_byte(struct sc8541_device *sc, u8 reg, u8 *data)
+{
+	s32 ret;
+
+	if (!sc->resume_completed) {
+		mca_log_err("device is suspended\n");
+		*data = 0;
+		return 0;
+	}
+
+	ret = i2c_smbus_read_byte_data(sc->client, reg);
 	if (ret < 0) {
 		mca_log_err("i2c read fail: can't read from reg 0x%02X\n", reg);
 		return ret;
 	}
-	*val = (u8)ret;
+
+	*data = (u8)ret;
 	return 0;
 }
 
 static int __sc8541_write_byte(struct sc8541_device *sc, u8 reg, u8 val)
 {
-	s32 ret = i2c_smbus_write_byte_data(sc->client, reg, val);
+	s32 ret;
 
+	if (!sc->resume_completed) {
+		mca_log_err("device is suspended\n");
+		return 0;
+	}
+
+	ret = i2c_smbus_write_byte_data(sc->client, reg, val);
 	if (ret < 0) {
-		mca_log_err(
-			"i2c write fail: can't write 0x%02X to reg 0x%02X: %d\n",
-			val, reg, ret);
+		mca_log_err("i2c write fail: can't write 0x%02X to reg 0x%02X: %d\n",
+			    val, reg, ret);
 		return ret;
 	}
+
 	return 0;
 }
 
-static int sc8541_update_bits(struct sc8541_device *sc, u8 reg, u8 mask, u8 val)
+static int sc8541_read_byte(struct sc8541_device *sc, u8 reg, u8 *data)
 {
-	u8 tmp;
 	int ret;
 
-	if (sc->i2c_disabled)
+	if (sc->skip_reads) {
+		*data = 0;
+		return 0;
+	}
+
+	mutex_lock(&sc->i2c_rw_lock);
+	ret = __sc8541_read_byte(sc, reg, data);
+	mutex_unlock(&sc->i2c_rw_lock);
+
+	return ret;
+}
+
+static int sc8541_write_byte(struct sc8541_device *sc, u8 reg, u8 val)
+{
+	int ret;
+
+	if (sc->skip_writes)
+		return 0;
+
+	mutex_lock(&sc->i2c_rw_lock);
+	ret = __sc8541_write_byte(sc, reg, val);
+	mutex_unlock(&sc->i2c_rw_lock);
+
+	return ret;
+}
+
+static int sc8541_update_bits(struct sc8541_device *sc, u8 reg, u8 mask, u8 data)
+{
+	int ret;
+	u8 tmp = 0;
+
+	if (sc->skip_reads || sc->skip_writes)
 		return 0;
 
 	mutex_lock(&sc->i2c_rw_lock);
@@ -117,81 +235,69 @@ static int sc8541_update_bits(struct sc8541_device *sc, u8 reg, u8 mask, u8 val)
 		mca_log_err("Failed: reg=%02X, ret=%d\n", reg, ret);
 		goto out;
 	}
-	tmp = (tmp & ~mask) | (val & mask);
+
+	tmp &= ~mask;
+	tmp |= data & mask;
+
 	ret = __sc8541_write_byte(sc, reg, tmp);
 	if (ret)
 		mca_log_err("Failed: reg=%02X, ret=%d\n", reg, ret);
+
 out:
 	mutex_unlock(&sc->i2c_rw_lock);
 	return ret;
 }
 
-static int sc8541_read_reg_locked(struct sc8541_device *sc, u8 reg, u8 *val)
+/* ---------- Core IC operations ---------- */
+
+static int sc8541_get_adc_data(struct sc8541_device *sc, int channel, u32 *result)
 {
 	int ret;
+	u8 val_h = 0, val_l = 0;
+	u16 raw;
+	u32 val;
 
-	if (sc->i2c_disabled) {
-		*val = 0;
-		return 0;
-	}
-
-	mutex_lock(&sc->i2c_rw_lock);
-	ret = __sc8541_read_byte(sc, reg, val);
-	mutex_unlock(&sc->i2c_rw_lock);
-	return ret;
-}
-
-static int sc8541_get_adc_data(struct sc8541_device *sc, int channel,
-			       u32 *result)
-{
-	u8 hi = 0, lo = 0;
-	u32 raw, val;
-	int ret;
-
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_ADC_BASE + channel * 2,
-				     &hi);
-	if (ret)
-		hi = 0;
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_ADC_BASE + channel * 2 + 1,
-				     &lo);
+	ret = sc8541_read_byte(sc, SC8541_REG_25 + (channel << 1), &val_h);
 	if (ret)
 		return ret;
 
-	raw = ((u32)hi << 8) | lo;
+	ret = sc8541_read_byte(sc, SC8541_REG_25 + (channel << 1) + 1, &val_l);
+	if (ret)
+		return ret;
+
+	raw = ((u16)val_h << 8) | val_l;
 	val = raw;
 
-	if (!sc->adc_scaled) {
-		*result = val & 0xffff;
-		return 0;
-	}
-
-	switch (channel) {
-	case SC8541_ADC_IBUS:
-		val = raw * 25 / 10;
-		break;
-	case SC8541_ADC_VBUS:
-		val = raw * 375 / 100;
-		break;
-	case SC8541_ADC_VUSB:
-	case SC8541_ADC_VWPC:
-		val = raw * 5;
-		break;
-	case SC8541_ADC_VOUT:
-	case SC8541_ADC_VBAT:
-		val = raw * 125 / 100;
-		break;
-	case SC8541_ADC_IBAT:
-		val = raw * 3125 / 1000;
-		break;
-	case SC8541_ADC_VAC:
-		val = raw * 9766 / 100000;
-		break;
-	case SC8541_ADC_TBAT:
-		val = raw * 9766 / 1000;
-		break;
-	default:
-		val = (raw >> 1) & 0x7fff;
-		break;
+	if (sc->adc_accuracy) {
+		switch (channel) {
+		case ADC_IBUS:
+			val = (raw * 25) / 10;
+			break;
+		case ADC_VBUS:
+			val = (raw * 375) / 100;
+			break;
+		case ADC_VAC1:
+		case ADC_VAC2:
+			val = raw * 5;
+			break;
+		case ADC_VOUT:
+		case ADC_VBAT:
+			val = (raw * 125) / 100;
+			break;
+		case ADC_IBAT:
+			val = (raw * 3125) / 1000;
+			break;
+		case ADC_TSBUS:
+			val = (raw * 9766) / 100000;
+			break;
+		case ADC_TSBAT:
+			val = (raw * 9766) / 1000;
+			break;
+		case ADC_TDIE:
+		default:
+			val = raw >> 1;
+			break;
+		}
 	}
 
 	*result = val & 0xffff;
@@ -200,229 +306,359 @@ static int sc8541_get_adc_data(struct sc8541_device *sc, int channel,
 
 static int sc8541_enable_ovpgate(struct sc8541_device *sc, bool enable)
 {
-	u8 val;
-	int ret, i;
+	int ret;
+	int count = 0;
+	u8 reg_val = 0;
+	bool cur_en = true;
 
-	sc->ovpgate_enable = enable;
-	if (!sc->acdrv_init_done)
+	sc->ovpgate_en = enable;
+	if (!sc->resume_flag)
 		msleep(30);
 
-	val = enable ? SC8541_OVPGATE_EN_MASK : 0;
-	ret = sc8541_update_bits(sc, SC8541_REG_40, SC8541_OVPGATE_EN_MASK,
-				 val);
+	ret = sc8541_update_bits(sc, SC8541_REG_40, BIT(5),
+				 enable ? BIT(5) : 0);
 	mca_log_info("%s enable %d, ret %d\n", sc->log_tag, enable, ret);
 
-	for (i = 0; i < SC8541_SET_OVPGATE_COUNT; i++) {
-		u8 reg = 0;
-		bool gate;
-
-		if (!sc8541_read_reg_locked(sc, SC8541_REG_40, &reg)) {
-			gate = !!(reg & SC8541_OVPGATE_EN_MASK);
-			if (gate == sc->ovpgate_enable) {
-				mca_log_info(
-					"ovpgate enable success, value %d\n",
-					reg);
+	while (count < SC8541_SET_OVPGATE_COUNT) {
+		if (!sc8541_read_byte(sc, SC8541_REG_40, &reg_val)) {
+			cur_en = !!(reg_val & BIT(5));
+			if (cur_en == sc->ovpgate_en) {
+				mca_log_info("ovpgate enable success, value %d\n",
+					     reg_val);
 				return 0;
 			}
 		}
-		mca_log_info("%s count %d, ovpgate_en %d\n", sc->log_tag, i,
-			     sc->ovpgate_enable);
-		ret = sc8541_update_bits(sc, SC8541_REG_40,
-					 SC8541_OVPGATE_EN_MASK, val);
+		mca_log_info("%s count %d, ovpgate_en %d, penable %d\n",
+			     sc->log_tag, count, sc->ovpgate_en, cur_en);
+		ret = sc8541_update_bits(sc, SC8541_REG_40, BIT(5),
+					 enable ? BIT(5) : 0);
 		msleep(10);
+		count++;
 	}
+
 	return ret;
 }
 
-static int sc8541_set_operation_mode(struct sc8541_device *sc,
-				     unsigned int mode)
+static int sc8541_get_ovpgate_status(struct sc8541_device *sc, bool *enable)
 {
-	u32 wm;
-	int ibus_ocp, vbus_ovp, vac_ovp, vac_val;
-	int ret = 0;
+	int ret;
+	u8 val = 0;
 
-	if (mode >= ARRAY_SIZE(sc8541_mode_table)) {
-		mca_log_info("%s operation mode error %d\n", sc->log_tag, mode);
+	ret = sc8541_read_byte(sc, SC8541_REG_40, &val);
+	mca_log_info("%s ovpgate_status SC8541_REG_40=0x%x\n", sc->log_tag, val);
+	if (ret) {
+		mca_log_info("%s get ovpgate status fail\n", sc->log_tag);
+		return ret;
+	}
+
+	*enable = !!(val & BIT(5));
+	return 0;
+}
+
+static int sc8541_check_charge_enabled(struct sc8541_device *sc, bool *enabled)
+{
+	int ret;
+	u8 val = 0;
+
+	ret = sc8541_read_byte(sc, SC8541_REG_0F, &val);
+	mca_log_info(">>>reg [0x0F] = 0x%02x\n", val);
+	if (!ret)
+		*enabled = !!(val & BIT(4));
+
+	return ret;
+}
+
+static int sc8541_set_operation_mode(struct sc8541_device *sc, int mode)
+{
+	static const int mode_map[6] = { 0, 0, 1, 0, 0, 0 };
+	int work_mode;
+	int ret = 0;
+	u32 th;
+	u8 reg_val;
+
+	if (mode < 0 || mode >= 6 || !(BIT(mode) & 0x27)) {
+		mca_log_info("%s operation mode error%d\n", sc->log_tag, mode);
 		return -1;
 	}
 
-	wm = sc8541_mode_table[mode];
-	sc->work_mode = wm;
+	work_mode = mode_map[mode];
+	sc->work_mode = work_mode;
 
-	ret |= sc8541_update_bits(sc, SC8541_REG_00, 0x80, 0);
-	ret |= sc8541_update_bits(sc, SC8541_REG_12, 0x80, 0x80);
-	ret |= sc8541_update_bits(sc, SC8541_REG_02, 0x80, 0x80);
-	ret |= sc8541_update_bits(sc, SC8541_REG_08, 0x80, 0);
-	ret |= sc8541_update_bits(sc, SC8541_REG_05, 0x80, 0);
-	ret |= sc8541_update_bits(sc, SC8541_REG_01, 0x80, 0);
-	ret |= sc8541_update_bits(sc, SC8541_REG_00, 0x7f,
-				  (max(sc->bat_ovp, 0xf00) - 0xf00) / 10);
-	ret |= sc8541_update_bits(sc, SC8541_REG_01, 0x7f,
-				  (max(sc->bat_ovp_alarm, 0xf00) - 0xf00) / 10);
+	ret |= sc8541_update_bits(sc, SC8541_REG_00, BIT(7), 0);
+	ret |= sc8541_update_bits(sc, SC8541_REG_12, BIT(7), BIT(7));
+	ret |= sc8541_update_bits(sc, SC8541_REG_02, BIT(7), BIT(7));
+	ret |= sc8541_update_bits(sc, SC8541_REG_08, BIT(7), 0);
+	ret |= sc8541_update_bits(sc, SC8541_REG_05, BIT(7), 0);
+	ret |= sc8541_update_bits(sc, SC8541_REG_01, BIT(7), 0);
+
+	th = sc->cfg.bat_ovp_th > 3840 ? sc->cfg.bat_ovp_th : 3840;
+	ret |= sc8541_update_bits(sc, SC8541_REG_00, 0x7f, (th - 3840) / 10);
+
+	th = sc->cfg.bat_ovp_alarm_th > 3840 ? sc->cfg.bat_ovp_alarm_th : 3840;
+	ret |= sc8541_update_bits(sc, SC8541_REG_01, 0x7f, (th - 3840) / 10);
+
 	ret |= sc8541_update_bits(sc, SC8541_REG_02, 0x7f, 0x50);
 
-	ibus_ocp = max(sc->bus_ocp[wm], 1000);
-	ret |= sc8541_update_bits(sc, SC8541_REG_08, 0x1f,
-				  (ibus_ocp - 1000) / 250);
+	th = sc->cfg.bus_ocp_th[work_mode] > 1000 ?
+	     sc->cfg.bus_ocp_th[work_mode] : 1000;
+	ret |= sc8541_update_bits(sc, SC8541_REG_08, 0x1f, (th - 1000) / 250);
 
-	vbus_ovp = max(sc->bus_ovp[wm], 7000);
-	ret |= sc8541_update_bits(sc, SC8541_REG_06, 0xff,
-				  (vbus_ovp - 7000) / 50);
+	th = sc->cfg.bus_ovp_th[work_mode] > 7000 ?
+	     sc->cfg.bus_ovp_th[work_mode] : 7000;
+	ret |= sc8541_update_bits(sc, SC8541_REG_06, 0xff, (th - 7000) / 50);
 
-	vac_ovp = sc->usb_ovp[wm];
-	if (vac_ovp == 10500)
-		vac_val = 0x20;
-	else if (vac_ovp == 12000)
-		vac_val = 0x40;
-	else if (vac_ovp == 14000)
-		vac_val = 0x60;
-	else if (vac_ovp == 16000)
-		vac_val = 0x80;
-	else if (vac_ovp == 18000)
-		vac_val = 0xa0;
-	else
-		vac_val = 0;
-	ret |= sc8541_update_bits(sc, SC8541_REG_0E, 0xe0, vac_val);
+	switch (sc->cfg.usb_ovp_th[work_mode]) {
+	case 10500:
+		reg_val = 0x20;
+		break;
+	case 12000:
+		reg_val = 0x40;
+		break;
+	case 14000:
+		reg_val = 0x60;
+		break;
+	case 16000:
+		reg_val = 0x80;
+		break;
+	case 18000:
+		reg_val = 0xa0;
+		break;
+	default:
+		reg_val = 0x00;
+		break;
+	}
+	ret |= sc8541_update_bits(sc, SC8541_REG_0E, 0xe0, reg_val);
 
 	mca_log_info("%s set operation mode %d reg %d work_mode %d\n",
-		     sc->log_tag, mode, wm, sc->work_mode);
-	ret |= sc8541_update_bits(sc, SC8541_REG_0F, SC8541_MODE_MASK,
-				  wm << SC8541_MODE_SHIFT);
+		     sc->log_tag, mode, work_mode, sc->work_mode);
 
+	ret |= sc8541_update_bits(sc, SC8541_REG_0F, BIT(3), work_mode << 3);
+	return ret;
+}
+
+static int sc8541_init_ACDRV1_mode(struct sc8541_device *sc)
+{
+	int ret;
+	u32 vac1 = 0, vbus = 0;
+
+	if (sc->support_wls && sc->ic_role != CP_ROLE_SLAVE) {
+		ret = sc8541_update_bits(sc, SC8541_REG_23, BIT(7), BIT(7));
+		ret |= sc8541_get_adc_data(sc, ADC_VAC1, &vac1);
+		ret |= sc8541_get_adc_data(sc, ADC_VBUS, &vbus);
+		if (!ret && vac1 >= 4001) {
+			ret = platform_class_wireless_set_enable_mode(0, false);
+			mca_log_err("%s not set manual vac1 %d, vbus %d, ret %d\n",
+				    sc->log_tag, vac1, vbus, ret);
+			if (ret)
+				return -EPROBE_DEFER;
+			sc->ovpgate_auto_flag = 1;
+			return 0;
+		}
+	}
+
+	ret = sc8541_update_bits(sc, SC8541_REG_40, BIT(6), BIT(6));
+	ret |= sc8541_enable_ovpgate(sc, true);
 	return ret;
 }
 
 static int sc8541_init_device(struct sc8541_device *sc)
 {
-	int ret = 0;
-	int retry = SC8541_INIT_RETRY;
+	int ret;
+	int retry = SC8541_INIT_RETRY_MAX;
+	u8 deglitch_val;
 
-	sc8541_update_bits(sc, SC8541_REG_0F, 0x80, 0);
+	sc8541_update_bits(sc, SC8541_REG_0F, BIT(7), 0);
 
 	do {
-		ret = sc8541_update_bits(sc, SC8541_REG_10, 0x04,
-					 0x04); /* enable wdt */
+		ret = sc8541_update_bits(sc, SC8541_REG_10, BIT(2), BIT(2));
+		mca_log_err("sc8541_enable_wdt %d\n", 0);
 
-		sc8541_update_bits(sc, SC8541_REG_23, 0x40, 0);
-		sc8541_update_bits(sc, SC8541_REG_23, 0x02, 0);
-		sc8541_update_bits(sc, SC8541_REG_23, 0x01, 0);
-		sc8541_update_bits(sc, SC8541_REG_24, 0x40, 0);
-		sc8541_update_bits(sc, SC8541_REG_24, 0x20, 0);
-		sc8541_update_bits(sc, SC8541_REG_24, 0x10, 0);
-		sc8541_update_bits(sc, SC8541_REG_24, 0x08, 0);
-		sc8541_update_bits(sc, SC8541_REG_24, 0x04, 0);
-		sc8541_update_bits(sc, SC8541_REG_24, 0x02, 0);
-		sc8541_update_bits(sc, SC8541_REG_24, 0x01, 0);
+		sc8541_update_bits(sc, SC8541_REG_23, BIT(6), 0);
+		sc8541_update_bits(sc, SC8541_REG_23, BIT(1), 0);
+		sc8541_update_bits(sc, SC8541_REG_23, BIT(0), 0);
 
-		if (!sc->support_wls || sc->cp_role == SC8541_ROLE_SLAVE) {
-			ret |= sc8541_update_bits(sc, SC8541_REG_40,
-						  SC8541_ACDRV_MANUAL_MASK,
-						  SC8541_ACDRV_MANUAL_MASK);
-			ret |= sc8541_enable_ovpgate(sc, true);
-		} else {
-			u32 vusb = 0, vbus = 0;
-			int r;
+		sc8541_update_bits(sc, SC8541_REG_24, BIT(6), 0);
+		sc8541_update_bits(sc, SC8541_REG_24, BIT(5), 0);
+		sc8541_update_bits(sc, SC8541_REG_24, BIT(4), 0);
+		sc8541_update_bits(sc, SC8541_REG_24, BIT(3), 0);
+		sc8541_update_bits(sc, SC8541_REG_24, BIT(2), 0);
+		sc8541_update_bits(sc, SC8541_REG_24, BIT(1), 0);
+		sc8541_update_bits(sc, SC8541_REG_24, BIT(0), 0);
 
-			r = sc8541_update_bits(sc, SC8541_REG_23,
-					       SC8541_ADC_EN_MASK,
-					       SC8541_ADC_EN_MASK);
-			r |= sc8541_get_adc_data(sc, SC8541_ADC_VUSB, &vusb);
-			r |= sc8541_get_adc_data(sc, SC8541_ADC_VBUS, &vbus);
-			if (r || vusb < 0xfa1) {
-				ret |= sc8541_update_bits(
-					sc, SC8541_REG_40,
-					SC8541_ACDRV_MANUAL_MASK,
-					SC8541_ACDRV_MANUAL_MASK);
-				ret |= sc8541_enable_ovpgate(sc, true);
-			} else {
-				int wr =
-					platform_class_wireless_set_enable_mode(
-						0, false);
+		ret |= sc8541_init_ACDRV1_mode(sc);
+		if (ret == -EPROBE_DEFER)
+			return ret;
 
-				mca_log_err(
-					"%s not set manual vac1 %d, vbus %d, ret %d\n",
-					sc->log_tag, vusb, vbus, wr);
-				if (wr) {
-					ret = -EIO;
-					break;
-				}
-				sc->acdrv_init_done = 1;
-			}
-		}
-
-		ret |= sc8541_update_bits(sc, SC8541_REG_03, 0x80, 0x80);
+		ret |= sc8541_update_bits(sc, SC8541_REG_03, BIT(7), BIT(7));
 		ret |= sc8541_update_bits(sc, SC8541_REG_03, 0x7f, 0x44);
-		ret |= sc8541_update_bits(sc, SC8541_REG_06, 0x80, 0);
-		ret |= sc8541_update_bits(sc, SC8541_REG_07, 0x80, 0x80);
+		ret |= sc8541_update_bits(sc, SC8541_REG_06, BIT(7), 0);
+		ret |= sc8541_update_bits(sc, SC8541_REG_07, BIT(7), BIT(7));
 		ret |= sc8541_update_bits(sc, SC8541_REG_07, 0x7f, 0x22);
-		ret |= sc8541_update_bits(sc, SC8541_REG_0A, 0x08, 0x08);
-		ret |= sc8541_update_bits(sc, SC8541_REG_0A, 0x04, 0x04);
-		ret |= sc8541_update_bits(sc, SC8541_REG_11, 0x0c, 0x0c);
-		ret |= sc8541_update_bits(sc, SC8541_REG_11, 0x70, 0x70);
-		ret |= sc8541_update_bits(sc, SC8541_REG_20, 0x20, 0x20);
-		ret |= sc8541_update_bits(sc, SC8541_REG_0D, 0xff, 0);
-		ret |= sc8541_update_bits(sc, SC8541_REG_0C, 0xff, 0);
-		ret |= sc8541_set_operation_mode(sc, 1);
-		ret |= sc8541_update_bits(sc, SC8541_REG_23, SC8541_ADC_EN_MASK,
-					  0);
+		ret |= sc8541_update_bits(sc, SC8541_REG_0A, BIT(3), BIT(3));
+		ret |= sc8541_update_bits(sc, SC8541_REG_0A, BIT(2), BIT(2));
 
-		if (ret >= 0) {
-			mca_log_err("%s success to init CP device\n",
-				    sc->log_tag);
+		switch (sc->cfg.bus_ucp_fall_deglitch) {
+		case 5000:
+			deglitch_val = 0x04;
+			break;
+		case 50000:
+			deglitch_val = 0x08;
+			break;
+		case 150000:
+			deglitch_val = 0x0c;
+			break;
+		default:
+			deglitch_val = 0x00;
 			break;
 		}
-	} while (--retry);
+		ret |= sc8541_update_bits(sc, SC8541_REG_11, 0x0c, deglitch_val);
+		ret |= sc8541_update_bits(sc, SC8541_REG_11, 0x70, 0x70);
+		ret |= sc8541_update_bits(sc, SC8541_REG_20, BIT(5), BIT(5));
+		ret |= sc8541_update_bits(sc, SC8541_REG_0D, 0xff, 0);
+		ret |= sc8541_update_bits(sc, SC8541_REG_0C, 0xff, 0);
+		ret |= sc8541_set_operation_mode(sc, CP_MODE_FORWARD_2_1);
+		ret |= sc8541_update_bits(sc, SC8541_REG_23, BIT(7), 0);
+		ret |= sc8541_update_bits(sc, SC8541_REG_0B, 0xff, 0x82);
+
+		if (ret >= 0) {
+			mca_log_err("%s success to init CP device\n", sc->log_tag);
+			return ret;
+		}
+	} while (--retry > 0);
 
 	return ret;
 }
 
-static void sc8541_dump_important_regs(struct sc8541_device *sc)
+static void sc8541_abnormal_charging_judge(struct sc8541_device *sc, u8 *regs)
 {
-	char buf[SC8541_DUMP_BUF_LEN];
-	u8 vals[ARRAY_SIZE(sc8541_reg_list)] = { 0 };
-	int i, len = 0;
+	/*
+	 * regs[] indices correspond to sc8541_reg_list[]:
+	 * [7]=0x15, [9]=0x17, [10]=0x18, [11]=0x19, [12]=0x1a, [13]=0x1b
+	 */
+	u8 r15 = regs[7];
+	u8 r17 = regs[9];
+	u8 r18 = regs[10];
+	u8 r19 = regs[11];
+	u8 r1a = regs[12];
+	u8 r1b = regs[13];
+	u32 tdie = 0;
 
-	buf[0] = '\0';
-	for (i = 0; i < ARRAY_SIZE(sc8541_reg_list); i++) {
-		if (!sc->i2c_disabled)
-			sc8541_read_reg_locked(sc, sc8541_reg_list[i],
-					       &vals[i]);
+	if (!(r15 & BIT(5))) {
+		mca_log_info("VOUT UVLO\n");
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_VOUT_UVLO, NULL);
+	}
 
-		len += scnprintf(buf + len, sizeof(buf) - len,
-				 "[0x%02X]=0x%02X,", sc8541_reg_list[i],
-				 vals[i]);
-		if (i == ARRAY_SIZE(sc8541_reg_list) - 1 ||
-		    ((i + 1) & 7) == 0) {
-			mca_log_info("%s %s\n", sc->log_tag, buf);
-			len = 0;
-			buf[0] = '\0';
-		}
+	if ((r15 & 0x1c) != 0x1c)
+		mca_log_info("%s VIN have problem\n", sc->log_tag);
+
+	if (r17 & BIT(4))
+		mca_log_info("%s VBUS_ERRORHI_STAT\n", sc->log_tag);
+
+	if (r17 & BIT(3))
+		mca_log_info("%sVBUS_ERRORLO_STAT\n", sc->log_tag);
+
+	if (r18 & BIT(7)) {
+		mca_log_info("%s VBAT_OVP\n", sc->log_tag);
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_VBAT_OVP, NULL);
+	}
+
+	if (r18 & BIT(4)) {
+		mca_log_info("%s IBAT_OCP\n", sc->log_tag);
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_IBAT_OCP, NULL);
+	}
+
+	if (r18 & BIT(1)) {
+		mca_log_info("%s VBUS_OVP\n", sc->log_tag);
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_VBUS_OVP, NULL);
+	}
+
+	if (r19 & BIT(7)) {
+		mca_log_info("%s IBUS_OCP\n", sc->log_tag);
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_IBUS_OCP, NULL);
+	}
+
+	if (r19 & BIT(5)) {
+		mca_log_info("%s IBUS_UCP_FALL_FLAG\n", sc->log_tag);
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_IBUS_UCP, NULL);
+	}
+
+	if (r1a & BIT(7)) {
+		mca_log_info("%s VAC1_OVP[USB]\n", sc->log_tag);
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_VUSB_OVP, NULL);
+	}
+
+	if (r1a & BIT(6)) {
+		mca_log_info("%s VAC2_OVP[WPC]\n", sc->log_tag);
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_VWPC_OVP, NULL);
+	}
+
+	if (r1b & BIT(0))
+		mca_log_info("%s WTD_TIMEOUT ARCH-TF-CHARGER\n", sc->log_tag);
+
+	if (r1b & BIT(1)) {
+		sc8541_get_adc_data(sc, ADC_TDIE, &tdie);
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_TSHUT_FLAG, &tdie);
+		mca_log_info("%s TDIE_ALM_FLAG, temp = %d\n", sc->log_tag, tdie);
 	}
 }
 
+static void sc8541_dump_important_regs(struct sc8541_device *sc)
+{
+	u8 regs[ARRAY_SIZE(sc8541_reg_list)] = { 0 };
+	char buf[256] = { 0 };
+	int i, len = 0;
+
+	for (i = 0; i < ARRAY_SIZE(sc8541_reg_list); i++) {
+		sc8541_read_byte(sc, sc8541_reg_list[i], &regs[i]);
+		len += scnprintf(buf + strlen(buf), sizeof(buf) - len,
+				 "[0x%02X]=0x%02X,", sc8541_reg_list[i], regs[i]);
+		if (i == ARRAY_SIZE(sc8541_reg_list) - 1 || ((i + 1) & 0x7) == 0) {
+			mca_log_info("%s %s\n", sc->log_tag, buf);
+			memset(buf, 0, sizeof(buf));
+			len = 0;
+		}
+	}
+
+	if (!(regs[9] & BIT(6)) || (regs[13] & BIT(1))) {
+		mca_log_info(" %s cp switching stop, enter abnormal charging judge\n",
+			     sc->log_tag);
+		sc8541_abnormal_charging_judge(sc, regs);
+	}
+}
+
+/* ---------- IRQ handling ---------- */
+
 static void sc8541_irq_handler(struct work_struct *work)
 {
-	struct sc8541_device *sc = container_of(to_delayed_work(work),
-						struct sc8541_device, irq_work);
-	u8 stat;
+	struct sc8541_device *sc = container_of(work, struct sc8541_device,
+						irq_work.work);
+	u8 val = 0;
+	int ret;
 
-	if (!sc->i2c_disabled &&
-	    !sc8541_read_reg_locked(sc, SC8541_REG_15, &stat)) {
-		if (stat & (1 << SC8541_VBUS_ERRORHI_BIT)) {
+	if (!sc8541_read_byte(sc, SC8541_REG_15, &val)) {
+		if (val & BIT(4)) {
 			mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
-					       MCA_EVENT_CP_VBUS_OVP, NULL);
-			if (sc->ovpgate_enable) {
-				sc8541_update_bits(sc, SC8541_REG_40,
-						   SC8541_ACDRV_MANUAL_MASK,
-						   SC8541_ACDRV_MANUAL_MASK);
-				sc->ovpgate_enable = 0;
-				sc8541_enable_ovpgate(sc, true);
-				mca_log_err("switch ovpgate to manual\n");
+					       MCA_EVENT_CP_VUSB_INSERT, NULL);
+			if (sc->ovpgate_auto_flag) {
+				ret = sc8541_update_bits(sc, SC8541_REG_40,
+							 BIT(6), BIT(6));
+				sc->ovpgate_auto_flag = 0;
+				ret |= sc8541_enable_ovpgate(sc, true);
+				mca_log_err("switch ovpgate to manual, ret %d\n", ret);
 			}
 		}
 	}
 
-	mca_log_err("%s handler\n", sc->log_tag);
+	mca_log_err("%s hanler %s\n", sc->log_tag, __func__);
 	sc8541_dump_important_regs(sc);
 }
 
@@ -430,39 +666,39 @@ static irqreturn_t sc8541_int_isr(int irq, void *dev_id)
 {
 	struct sc8541_device *sc = dev_id;
 
-	mca_log_info("%s int_isr\n", sc->log_tag);
-	queue_delayed_work(system_wq, &sc->irq_work, 0);
+	mca_log_info("%s %s\n", sc->log_tag, __func__);
+	schedule_delayed_work(&sc->irq_work, 0);
+
 	return IRQ_HANDLED;
 }
 
-static int ops_cp_enable_charge(bool en, void *data)
+/* ---------- Platform CP ops ---------- */
+
+static int ops_cp_enable_charge(bool enable, void *data)
 {
 	struct sc8541_device *sc = data;
 	int ret;
 
-	mca_log_err("sc8541 charger %s\n", en ? "enable" : "disable");
-	ret = sc8541_update_bits(sc, SC8541_REG_0F, SC8541_CHG_EN_MASK,
-				 en ? SC8541_CHG_EN_MASK : 0);
+	mca_log_err("sc8541 charger %s\n", enable ? "enable" : "disable");
+	ret = sc8541_update_bits(sc, SC8541_REG_0F, BIT(4),
+				 enable ? BIT(4) : 0);
 	if (ret)
 		mca_log_err("%s failed enable cp charge\n", sc->log_tag);
+
 	return ret;
 }
 
-static int ops_cp_get_charge_enable(bool *en, void *data)
+static int ops_cp_get_charge_enable(bool *enable, void *data)
 {
 	struct sc8541_device *sc = data;
-	u8 val = 0;
 	int ret;
 
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_0F, &val);
-	mca_log_info(">>>reg [0x0F] = 0x%02x\n", val);
-	if (ret) {
+	ret = sc8541_check_charge_enabled(sc, enable);
+	if (ret)
 		mca_log_err("%s failed get enable cp charge status ret =%d\n",
 			    sc->log_tag, ret);
-		return ret;
-	}
-	*en = !!(val & SC8541_CHG_EN_MASK);
-	return 0;
+
+	return ret;
 }
 
 static int ops_cp_get_present(bool *present, void *data)
@@ -473,146 +709,151 @@ static int ops_cp_get_present(bool *present, void *data)
 	return 0;
 }
 
-static int ops_cp_get_vbatt(u32 *val, void *data)
+static int ops_cp_get_vbatt(u32 *vbatt, void *data)
 {
-	return sc8541_get_adc_data(data, SC8541_ADC_VBAT, val);
+	return sc8541_get_adc_data(data, ADC_VBAT, vbatt);
 }
 
-static int ops_cp_get_ibatt(u32 *val, void *data)
+static int ops_cp_get_ibatt(u32 *ibatt, void *data)
 {
-	return sc8541_get_adc_data(data, SC8541_ADC_IBAT, val);
+	return sc8541_get_adc_data(data, ADC_IBAT, ibatt);
 }
 
-static int ops_cp_get_battery_temmperature(u32 *val, void *data)
+static int ops_cp_get_battery_temmperature(u32 *tbat, void *data)
 {
-	return sc8541_get_adc_data(data, SC8541_ADC_TBAT, val);
+	return sc8541_get_adc_data(data, ADC_TSBAT, tbat);
 }
 
-static int ops_cp_get_vbus(u32 *val, void *data)
+static int ops_cp_get_vbus(u32 *vbus, void *data)
 {
-	return sc8541_get_adc_data(data, SC8541_ADC_VBUS, val);
+	return sc8541_get_adc_data(data, ADC_VBUS, vbus);
 }
 
-static int ops_cp_get_ibus(u32 *val, void *data)
+static int ops_cp_get_ibus(u32 *ibus, void *data)
 {
-	return sc8541_get_adc_data(data, SC8541_ADC_IBUS, val);
+	return sc8541_get_adc_data(data, ADC_IBUS, ibus);
 }
 
-static int ops_cp_get_vusb(u32 *val, void *data)
-{
-	return sc8541_get_adc_data(data, SC8541_ADC_VUSB, val);
-}
-
-static int ops_cp_get_tdie(int *val, void *data)
-{
-	return sc8541_get_adc_data(data, SC8541_ADC_TDIE, (u32 *)val);
-}
-
-static int ops_cp_enable_ovpgate(bool en, void *data)
+static int ops_cp_enable_ovpgate(bool enable, void *data)
 {
 	struct sc8541_device *sc = data;
 	int ret;
 
-	sc8541_update_bits(sc, SC8541_REG_40, SC8541_ACDRV_MANUAL_MASK,
-			   SC8541_ACDRV_MANUAL_MASK);
-	ret = sc8541_enable_ovpgate(sc, en);
+	sc8541_update_bits(sc, SC8541_REG_40, BIT(6), BIT(6));
+	ret = sc8541_enable_ovpgate(sc, enable);
 	if (ret)
 		mca_log_info("%s failed enable cp acdrv manual\n", sc->log_tag);
+
 	return ret;
 }
 
-static u32 sc8541_ovp_type;
-static bool sc8541_ovp_enable_flag;
-
-static int ops_cp_enable_ovpgate_with_check(int type, bool en, void *data)
+static int ops_cp_enable_ovpgate_with_check(int type, bool enable, void *data)
 {
 	struct sc8541_device *sc = data;
-	u32 bit = 1u << (type & 0x1f);
+	static int ovp_type;
+	static bool ovp_enable_flag = true;
 	int ret;
 
-	if (en) {
-		sc8541_ovp_type &= ~bit;
-		if ((sc8541_ovp_type != 0) == (!sc8541_ovp_enable_flag))
+	if (enable) {
+		ovp_type &= ~BIT(type);
+		if (ovp_type || ovp_enable_flag)
 			return 0;
 	} else {
-		sc8541_ovp_type |= bit;
-		if (sc8541_ovp_enable_flag)
+		ovp_type |= BIT(type);
+		if (!ovp_enable_flag)
 			return 0;
 	}
 
-	sc8541_ovp_enable_flag = en;
-	ret = sc8541_update_bits(sc, SC8541_REG_40, SC8541_ACDRV_MANUAL_MASK,
-				 SC8541_ACDRV_MANUAL_MASK);
-	ret |= sc8541_enable_ovpgate(sc, en);
+	ovp_enable_flag = enable;
+	ret = sc8541_update_bits(sc, SC8541_REG_40, BIT(6), BIT(6));
+	ret |= sc8541_enable_ovpgate(sc, enable);
 	if (ret)
-		mca_log_info("%s failed enable cp ovpgate with check\n",
-			     sc->log_tag);
+		mca_log_info("%s failed enable cp ovpgate with check\n", sc->log_tag);
+
 	return ret;
 }
 
-static int ops_cp_get_ovpgate_status(bool *en, void *data)
+static int ops_cp_get_ovpgate_status(bool *enable, void *data)
 {
 	struct sc8541_device *sc = data;
-	u8 val = 0;
 	int ret;
 
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_40, &val);
-	mca_log_info("%s ovpgate_status SC8541_REG_40=0x%x\n", sc->log_tag,
-		     val);
-	if (ret) {
-		mca_log_info("%s get ovpgate status fail\n", sc->log_tag);
-		return ret;
-	}
-	*en = !!(val & SC8541_OVPGATE_EN_MASK);
-	return 0;
+	ret = sc8541_get_ovpgate_status(sc, enable);
+	if (ret)
+		mca_log_info("%s failed enable cp acdrv manual\n", sc->log_tag);
+
+	return ret;
+}
+
+static int ops_cp_get_vusb(u32 *vusb, void *data)
+{
+	return sc8541_get_adc_data(data, ADC_VAC1, vusb);
+}
+
+static int ops_cp_set_busovp(int val, void *data)
+{
+	struct sc8541_device *sc = data;
+	int ret;
+	int th = val > 7000 ? val : 7000;
+
+	ret = sc8541_update_bits(sc, SC8541_REG_06, 0xff, (th - 7000) / 50);
+	if (ret)
+		mca_log_err("%s failed set cp busovp\n", sc->log_tag);
+
+	return ret;
 }
 
 static int ops_cp_set_mode(int mode, void *data)
 {
 	struct sc8541_device *sc = data;
-	int ret = sc8541_set_operation_mode(sc, mode);
+	int ret;
 
+	ret = sc8541_set_operation_mode(sc, mode);
 	if (ret)
 		mca_log_err("%s failed set cp charge mode\n", sc->log_tag);
+
 	return ret;
 }
 
 static int ops_cp_get_mode(int *mode, void *data)
 {
 	struct sc8541_device *sc = data;
-	u8 val = 0;
 	int ret;
+	u8 val = 0;
 
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_0F, &val);
+	ret = sc8541_read_byte(sc, SC8541_REG_0F, &val);
 	if (ret) {
 		*mode = 0;
 		mca_log_err("%s failed to get div_mode\n", sc->log_tag);
 		return ret;
 	}
-	*mode = (val >> SC8541_MODE_SHIFT) & 1;
+
+	*mode = (val >> 3) & 0x1;
 	return 0;
 }
 
-static int ops_cp_device_init(int val, void *data)
+static int ops_cp_device_init(int value, void *data)
 {
 	struct sc8541_device *sc = data;
-	int ret = sc8541_init_device(sc);
+	int ret;
 
+	ret = sc8541_init_device(sc);
 	if (ret)
 		mca_log_err("%s failed init cp init device\n", sc->log_tag);
+
 	return ret;
 }
 
-static int ops_cp_enable_adc(bool en, void *data)
+static int ops_cp_enable_adc(bool enable, void *data)
 {
-	return sc8541_update_bits(data, SC8541_REG_23, SC8541_ADC_EN_MASK,
-				  en ? SC8541_ADC_EN_MASK : 0);
+	return sc8541_update_bits(data, SC8541_REG_23, BIT(7),
+				  enable ? BIT(7) : 0);
 }
 
-static int ops_cp_get_bypass_support(bool *support, void *data)
+static int ops_cp_get_bypass_support(bool *status, void *data)
 {
-	*support = true;
-	mca_log_info("ops_cp_get_bypass_support %d\n", 1);
+	*status = true;
+	mca_log_info("%s %d\n", __func__, 1);
 	return 0;
 }
 
@@ -622,257 +863,203 @@ static int ops_cp_dump_register(void *data)
 	return 0;
 }
 
-static int ops_cp_get_chip_vendor(int *vendor, void *data)
+static int ops_cp_get_chip_vendor(int *chip_vendor, void *data)
 {
 	struct sc8541_device *sc = data;
 
-	*vendor = sc->chip_vendor;
+	*chip_vendor = sc->chip_vendor;
+	mca_log_info("%s %d\n", sc->log_tag, sc->chip_vendor);
 	return 0;
 }
 
-static int ops_cp_get_probe_status(void *data)
-{
-	struct sc8541_device *sc = data;
-
-	return sc->probe_done == 0;
-}
-
-static int ops_enable_acdrv_manual(bool en, void *data)
+static int ops_enable_acdrv_manual(bool enable, void *data)
 {
 	struct sc8541_device *sc = data;
 	int ret;
 
-	ret = sc8541_update_bits(sc, SC8541_REG_40, SC8541_ACDRV_MANUAL_MASK,
-				 en ? SC8541_ACDRV_MANUAL_MASK : 0);
+	ret = sc8541_update_bits(sc, SC8541_REG_40, BIT(6),
+				 enable ? BIT(6) : 0);
 	if (ret)
 		mca_log_info("%s failed enable cp acdrv manual\n", sc->log_tag);
+
 	return ret;
 }
 
-static int ops_cp_get_int_stat(int type, bool *result, void *data)
+static int ops_cp_get_int_stat(int channel, bool *result, void *data)
 {
 	struct sc8541_device *sc = data;
-	u8 val = 0;
 	int ret;
+	u8 val = 0;
 
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_15, &val);
-	switch (type) {
-	case 5:
-		*result = (val >> 4) & 1;
+	ret = sc8541_read_byte(sc, SC8541_REG_15, &val);
+	switch (channel) {
+	case CP_VBUS_PRESENT_STAT:
+		*result = !!(val & BIT(2));
 		break;
-	case 4:
-		*result = (val >> 3) & 1;
+	case VOUT_INSERT_STAT:
+		*result = !!(val & BIT(3));
 		break;
-	case 3:
-		*result = (val >> 2) & 1;
+	case VOUT_OK_CHG_STAT:
+		*result = !!(val & BIT(4));
 		break;
 	default:
-		*result = 0;
+		*result = false;
 		break;
 	}
+
 	if (ret)
-		mca_log_info("failed get int stat %d\n", type);
+		mca_log_info("failed get int stat %d\n", channel);
+
 	return ret;
 }
 
 static int ops_cp_get_errorhl_stat(int *stat, void *data)
 {
 	struct sc8541_device *sc = data;
-	u8 val = 0;
 	int ret;
+	u8 val = 0;
 
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_17, &val);
+	ret = sc8541_read_byte(sc, SC8541_REG_17, &val);
 	if (ret) {
 		mca_log_err("%s get pmid error stat fail\n", sc->log_tag);
 		return ret;
 	}
 
-	if (val & (1 << 3))
-		*stat = 1;
-	else if (val & (1 << 4))
-		*stat = 2;
-	else
-		*stat = 0;
+	*stat = CP_PMID_ERROR_OK;
+	if (val & BIT(3))
+		*stat = CP_PMID_ERROR_LOW;
+	else if (val & BIT(4))
+		*stat = CP_PMID_ERROR_HIGH;
 
-	mca_log_info("%s val: 0x%02x, stat: %d\n", sc->log_tag, val, *stat);
+	mca_log_info("%s val: 0x%02x, stat: %d", sc->log_tag, val, *stat);
 	return 0;
 }
 
-static int ops_cp_enable_busucp(bool en, void *data)
+static int ops_cp_enable_busucp(bool enable, void *data)
 {
 	struct sc8541_device *sc = data;
 	int ret;
 
-	ret = sc8541_update_bits(sc, SC8541_REG_05, 0x80, en ? 0 : 0x80);
+	ret = sc8541_update_bits(sc, SC8541_REG_05, BIT(7),
+				 enable ? 0 : BIT(7));
 	if (ret)
-		mca_log_err("%s failed to [%d] busucp ret=%d\n", sc->log_tag,
-			    en, ret);
+		mca_log_err("%s failed to [%d] busucp ret=%d\n",
+			    sc->log_tag, enable, ret);
+
 	return ret;
 }
 
-static int sc8541_check_adc_enabled(struct sc8541_device *sc, bool *en)
+static int ops_cp_get_tdie(int *tdie, void *data)
 {
-	u8 val = 0;
+	u32 val = 0;
 	int ret;
 
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_23, &val);
-	mca_log_info("%s >>>reg [0x23] = 0x%02x\n", sc->log_tag, val);
-	if (ret)
-		return ret;
-	*en = !!(val & SC8541_ADC_EN_MASK);
-	return 0;
-}
+	ret = sc8541_get_adc_data(data, ADC_TDIE, &val);
+	if (!ret)
+		*tdie = (int)val;
 
-static int sc8541_check_charge_enabled(struct sc8541_device *sc, bool *en)
-{
-	u8 val = 0;
-	int ret;
-
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_0F, &val);
-	mca_log_info("%s >>>reg [0x0F] = 0x%02x\n", sc->log_tag, val);
-	if (ret)
-		return ret;
-	*en = !!(val & SC8541_CHG_EN_MASK);
-	return 0;
-}
-
-static int sc8541_get_ovpgate_status(struct sc8541_device *sc, bool *en)
-{
-	u8 val = 0;
-	int ret;
-
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_40, &val);
-	mca_log_info("%s ovpgate_status SC8541_REG_40=0x%x\n", sc->log_tag, val);
-	if (ret) {
-		mca_log_info("%s get ovpgate status fail\n", sc->log_tag);
-		return ret;
-	}
-	*en = !!(val & SC8541_OVPGATE_EN_MASK);
-	return 0;
-}
-
-static int ops_cp_get_adc_enable(bool *en, void *data)
-{
-	struct sc8541_device *sc = data;
-	int ret;
-
-	ret = sc8541_check_adc_enabled(sc, en);
-	if (ret)
-		mca_log_err("%s failed get enable cp adc status ret =%d\n",
-			    sc->log_tag, ret);
 	return ret;
 }
 
-static int ops_cp_get_vout(u32 *val, void *data)
+static int ops_cp_set_revchg(bool enable, void *data)
 {
 	struct sc8541_device *sc = data;
-
-	return sc8541_get_adc_data(sc, SC8541_ADC_VOUT, val);
-}
-
-static int ops_cp_enable_vbus_errorhi(bool en, void *data)
-{
-	struct sc8541_device *sc = data;
-
-	return sc8541_update_bits(sc, SC8541_REG_21, SC8541_VBUS_ERRORHI_EN_MASK,
-				  en ? 0 : SC8541_VBUS_ERRORHI_EN_MASK);
-}
-
-static int ops_cp_enable_vbus_errorlo(bool en, void *data)
-{
-	struct sc8541_device *sc = data;
-
-	return sc8541_update_bits(sc, SC8541_REG_21, SC8541_VBUS_ERRORLO_EN_MASK,
-				  en ? 0 : SC8541_VBUS_ERRORLO_EN_MASK);
-}
-
-static int ops_cp_set_busovp(int mv, void *data)
-{
-	struct sc8541_device *sc = data;
-	int ret;
-
-	if (mv <= SC8541_BUSOVP_BASE_MV)
-		mv = SC8541_BUSOVP_BASE_MV;
-	ret = sc8541_update_bits(sc, SC8541_REG_06, 0xff,
-				 (mv - SC8541_BUSOVP_BASE_MV) / SC8541_BUSOVP_STEP_MV);
-	if (ret)
-		mca_log_err("%s failed set cp busovp\n", sc->log_tag);
-	return ret;
-}
-
-static int ops_cp_set_manual_revchg_mode(bool en, void *data)
-{
-	struct sc8541_device *sc = data;
-	int ret;
-
-	ret  = sc8541_update_bits(sc, SC8541_REG_05, 0x80, en ? 0x80 : 0);
-	ret |= sc8541_update_bits(sc, SC8541_REG_05, 0x04, en ? 0x04 : 0);
-	ret |= sc8541_update_bits(sc, SC8541_REG_41, 0x80, en ? 0x80 : 0);
-	ret |= sc8541_update_bits(sc, SC8541_REG_41, 0x10, en ? 0x10 : 0);
-	if (ret)
-		mca_log_err("%s set revchg fail %d, ret %d\n", sc->log_tag, en,
-			    ret);
-
-	if (en) {
-		if (!sc->quick_revchg_ws->active) {
-			mca_log_info("%s awake quick revchg lock\n", sc->log_tag);
-			__pm_stay_awake(sc->quick_revchg_ws);
-		} else {
-			mca_log_info("%s quick revchg Locked, ignore...\n",
-				     sc->log_tag);
-		}
-	} else {
-		if (sc->quick_revchg_ws->active) {
-			mca_log_info("%s Release quick revchg lock\n",
-				     sc->log_tag);
-			__pm_relax(sc->quick_revchg_ws);
-		} else {
-			mca_log_info("%s quick revchg released, ignore...\n",
-				     sc->log_tag);
-		}
-	}
-	return ret;
-}
-
-static int ops_cp_set_revchg(bool en, void *data)
-{
-	struct sc8541_device *sc = data;
-	bool ovpgate_en = 0, chg_en = 0;
-	u8 val = 0;
-	int cp_mode, retry;
+	int retry;
+	bool ovp_en, chg_en;
+	u8 reg_val = 0;
+	int mode;
 
 	for (retry = 0; retry < 10; retry++) {
-		ovpgate_en = 0;
-		chg_en = 0;
-		if (en) {
-			sc8541_update_bits(sc, SC8541_REG_40, 0x40, 0x40);
+		ovp_en = false;
+		chg_en = false;
+
+		if (enable) {
+			sc8541_update_bits(sc, SC8541_REG_40, BIT(6), BIT(6));
 			sc8541_enable_ovpgate(sc, true);
-			sc8541_get_ovpgate_status(sc, &ovpgate_en);
-			mca_log_info("%s ovpgate_enable status: %d\n",
-				     sc->log_tag, ovpgate_en);
-			if (ovpgate_en)
+			sc8541_get_ovpgate_status(sc, &ovp_en);
+			mca_log_info("ovpgate_enable status: %d", ovp_en);
+			if (ovp_en)
 				return 0;
 		} else {
-			sc8541_update_bits(sc, SC8541_REG_0F,
-					   SC8541_CHG_EN_MASK, 0);
-			sc8541_set_operation_mode(sc, 1);
-			sc8541_get_ovpgate_status(sc, &ovpgate_en);
-			cp_mode = 0;
-			if (!sc->i2c_disabled) {
-				sc8541_read_reg_locked(sc, SC8541_REG_0F, &val);
-				cp_mode = !!(val & SC8541_CP_MODE_MASK);
-			}
+			mca_log_err("sc8541 charger %s\n", "disable");
+			sc8541_update_bits(sc, SC8541_REG_0F, BIT(4), 0);
+			sc8541_set_operation_mode(sc, CP_MODE_FORWARD_2_1);
+			sc8541_get_ovpgate_status(sc, &ovp_en);
+
+			reg_val = 0;
+			sc8541_read_byte(sc, SC8541_REG_0F, &reg_val);
+			mode = (reg_val >> 3) & 0x1;
+
 			sc8541_check_charge_enabled(sc, &chg_en);
-			mca_log_info("%s cp mode: %d, charging_enable: %d\n",
-				     sc->log_tag, cp_mode, chg_en);
-			if (!cp_mode && !chg_en)
+			mca_log_info("cp mode: %d, charging_enable: %d",
+				     mode, chg_en);
+			if (!mode && !chg_en)
 				return 0;
 		}
-		mca_log_info("%s failed set revchg: retry:%d\n", sc->log_tag,
-			     retry);
+
+		mca_log_info("%s failed set revchg: retry:%d \n",
+			     sc->log_tag, retry);
 		msleep(20);
 	}
+
 	return -1;
+}
+
+static int ops_cp_get_probe_status(void *data)
+{
+	struct sc8541_device *sc = data;
+
+	return sc->probe_ok ? 0 : 1;
+}
+
+static int ops_cp_set_manual_revchg_mode(bool enable, void *data)
+{
+	struct sc8541_device *sc = data;
+	int ret;
+
+	ret = sc8541_update_bits(sc, SC8541_REG_05, BIT(7),
+				 enable ? BIT(7) : 0);
+	ret |= sc8541_update_bits(sc, SC8541_REG_05, BIT(2),
+				  enable ? BIT(2) : 0);
+	ret |= sc8541_update_bits(sc, SC8541_REG_41, BIT(7),
+				  enable ? BIT(7) : 0);
+	ret |= sc8541_update_bits(sc, SC8541_REG_41, BIT(4),
+				  enable ? BIT(4) : 0);
+	if (ret)
+		mca_log_err("%s set revchg fail %d, ret %d\n",
+			    sc->log_tag, enable, ret);
+
+	if (sc->quick_revchg_ws) {
+		if (enable) {
+			if (!sc->quick_revchg_ws->active) {
+				mca_log_info("awake quick revchg lock \n");
+				__pm_stay_awake(sc->quick_revchg_ws);
+			} else {
+				mca_log_info("quick revchg Locked, ignore...\n");
+			}
+		} else {
+			if (sc->quick_revchg_ws->active) {
+				mca_log_info("Release quick revchg lock \n");
+				__pm_relax(sc->quick_revchg_ws);
+			} else {
+				mca_log_info("quick revchg released, ignore...\n");
+			}
+		}
+	}
+
+	return ret;
+}
+
+static int ops_cp_enable_vbus_errorhi(bool enable, void *data)
+{
+	return sc8541_update_bits(data, SC8541_REG_21, BIT(4),
+				  enable ? 0 : BIT(4));
+}
+
+static int ops_cp_enable_vbus_errorlo(bool enable, void *data)
+{
+	return sc8541_update_bits(data, SC8541_REG_21, BIT(3),
+				  enable ? 0 : BIT(3));
 }
 
 static struct platform_class_cp_ops sc8541_chg_ops = {
@@ -884,8 +1071,11 @@ static struct platform_class_cp_ops sc8541_chg_ops = {
 	.cp_get_battery_temperature = ops_cp_get_battery_temmperature,
 	.cp_get_bus_voltage = ops_cp_get_vbus,
 	.cp_get_bus_current = ops_cp_get_ibus,
+	.cp_enable_ovpgate = ops_cp_enable_ovpgate,
+	.cp_enable_ovpgate_with_check = ops_cp_enable_ovpgate_with_check,
+	.cp_get_ovpgate_status = ops_cp_get_ovpgate_status,
 	.cp_get_usb_voltage = ops_cp_get_vusb,
-	.cp_get_tdie = ops_cp_get_tdie,
+	.cp_set_busovp = ops_cp_set_busovp,
 	.cp_set_mode = ops_cp_set_mode,
 	.cp_get_mode = ops_cp_get_mode,
 	.cp_device_init = ops_cp_device_init,
@@ -893,84 +1083,82 @@ static struct platform_class_cp_ops sc8541_chg_ops = {
 	.cp_get_bypass_support = ops_cp_get_bypass_support,
 	.cp_dump_register = ops_cp_dump_register,
 	.cp_get_chip_vendor = ops_cp_get_chip_vendor,
-	.cp_get_probe_ok = ops_cp_get_probe_status,
 	.cp_enable_acdrv_manual = ops_enable_acdrv_manual,
-	.cp_enable_ovpgate = ops_cp_enable_ovpgate,
-	.cp_enable_ovpgate_with_check = ops_cp_enable_ovpgate_with_check,
-	.cp_get_ovpgate_status = ops_cp_get_ovpgate_status,
 	.cp_get_int_stat = ops_cp_get_int_stat,
 	.cp_get_errorhl_stat = ops_cp_get_errorhl_stat,
 	.cp_enable_busucp = ops_cp_enable_busucp,
-	.cp_get_battery_vout = ops_cp_get_vout,
-	.cp_get_adc_enabled = ops_cp_get_adc_enable,
+	.cp_get_tdie = ops_cp_get_tdie,
+	.cp_set_revchg = ops_cp_set_revchg,
+	.cp_get_probe_ok = ops_cp_get_probe_status,
+	.cp_set_manual_revchg_mode = ops_cp_set_manual_revchg_mode,
 	.cp_enable_vbus_errorhi = ops_cp_enable_vbus_errorhi,
 	.cp_enable_vbus_errorlo = ops_cp_enable_vbus_errorlo,
-	.cp_set_busovp = ops_cp_set_busovp,
-	.cp_set_manual_revchg_mode = ops_cp_set_manual_revchg_mode,
-	.cp_set_cp_reverse_mode = ops_cp_set_revchg,
 };
 
-/* ---- debugfs ---- */
+static int sc8541_register_platform(struct sc8541_device *sc)
+{
+	sc8541_update_bits(sc, SC8541_REG_0F, BIT(7), 0);
+	return platform_class_cp_register_ops(sc->ic_role, &sc8541_chg_ops, sc);
+}
 
-#ifdef CONFIG_DEBUG_FS
-enum cp_attr_list {
-	CP_DEBUG_PROP_ADDRESS,
-	CP_DEBUG_PROP_COUNT,
-	CP_DEBUG_PROP_DATA,
-};
+/* ---------- Debugfs ---------- */
 
-static struct reg_context {
+static struct {
 	int address;
 	int count;
-	int data;
 } reg_info;
 
 static ssize_t cp_debugfs_show(void *priv_data, char *buf)
 {
 	struct mca_debugfs_attr_data *attr_data = priv_data;
-	struct mca_debugfs_attr_info *attr_info = attr_data->attr_info;
-	struct sc8541_device *sc = attr_data->private;
-	ssize_t count = 0;
-	u8 val = 0;
+	struct mca_debugfs_attr_info *attr_info;
+	struct sc8541_device *sc;
+	char tmp[600] = { 0 };
 	int i;
+	u8 val = 0;
+	ssize_t count = 0;
 
-	if (!sc || !attr_info) {
+	if (!attr_data || !attr_data->private || !attr_data->attr_info) {
 		mca_log_err("null pointer show\n");
-		return count;
+		return 0;
 	}
+
+	attr_info = attr_data->attr_info;
+	sc = attr_data->private;
 
 	switch (attr_info->debugfs_attr_name) {
 	case CP_DEBUG_PROP_ADDRESS:
-		count = scnprintf(buf, PAGE_SIZE, "%02x\n", reg_info.address);
-		break;
+		return scnprintf(buf, PAGE_SIZE, "%02x\n", reg_info.address);
 	case CP_DEBUG_PROP_COUNT:
-		count = scnprintf(buf, PAGE_SIZE, "%x\n", reg_info.count);
-		break;
+		return scnprintf(buf, PAGE_SIZE, "%x\n", reg_info.count);
 	case CP_DEBUG_PROP_DATA:
 		for (i = 0; i < reg_info.count && count < PAGE_SIZE - 1; i++) {
-			sc8541_read_reg_locked(sc, reg_info.address + i, &val);
-			count += scnprintf(buf + count, PAGE_SIZE - count,
-					   "%02x: %02x\n", reg_info.address + i,
-					   val);
+			val = 0;
+			sc8541_read_byte(sc, reg_info.address + i, &val);
+			count += scnprintf(tmp, sizeof(tmp), "%02x: %02x\n",
+					   reg_info.address + i, val);
+			strlcat(buf, tmp, PAGE_SIZE);
 		}
-		break;
+		return count;
 	default:
-		break;
+		return 0;
 	}
-	return count;
 }
 
 static ssize_t cp_debugfs_store(void *priv_data, const char *buf, size_t count)
 {
 	struct mca_debugfs_attr_data *attr_data = priv_data;
-	struct mca_debugfs_attr_info *attr_info = attr_data->attr_info;
-	struct sc8541_device *sc = attr_data->private;
+	struct mca_debugfs_attr_info *attr_info;
+	struct sc8541_device *sc;
 	int val = 0;
 
-	if (!sc || !attr_info) {
+	if (!attr_data || !attr_data->private || !attr_data->attr_info) {
 		mca_log_err("null pointer store\n");
 		return count;
 	}
+
+	attr_info = attr_data->attr_info;
+	sc = attr_data->private;
 
 	if (kstrtoint(buf, 16, &val))
 		return -EINVAL;
@@ -980,18 +1168,15 @@ static ssize_t cp_debugfs_store(void *priv_data, const char *buf, size_t count)
 		reg_info.address = val;
 		break;
 	case CP_DEBUG_PROP_COUNT:
-		reg_info.count = clamp(val, 1, SC8541_MAX_REG);
+		reg_info.count = clamp(val, 1, SC8541_MAX_REG_COUNT);
 		break;
 	case CP_DEBUG_PROP_DATA:
-		if (!sc->i2c_disabled) {
-			mutex_lock(&sc->i2c_rw_lock);
-			__sc8541_write_byte(sc, reg_info.address, val);
-			mutex_unlock(&sc->i2c_rw_lock);
-		}
+		sc8541_write_byte(sc, reg_info.address, (u8)val);
 		break;
 	default:
 		break;
 	}
+
 	return count;
 }
 
@@ -1000,58 +1185,73 @@ static struct mca_debugfs_attr_info cp_debugfs_field_tbl[] = {
 	mca_debugfs_attr(cp_debugfs, 0664, CP_DEBUG_PROP_COUNT, count),
 	mca_debugfs_attr(cp_debugfs, 0600, CP_DEBUG_PROP_DATA, data),
 };
-#define CP_DEBUGFS_ATTRS_SIZE ARRAY_SIZE(cp_debugfs_field_tbl)
-#endif /* CONFIG_DEBUG_FS */
+
+/* ---------- DT parse & probe ---------- */
 
 static int sc8541_parse_dt(struct sc8541_device *sc)
 {
-	struct device_node *node = sc->dev->of_node;
+	struct device_node *np = sc->dev->of_node;
 
-	if (!node) {
+	if (!np) {
 		mca_log_err("device tree info missing\n");
-		return -ENODEV;
+		return -EINVAL;
 	}
 
-	mca_parse_dts_u32(node, "ic_role", &sc->cp_role, 0);
-	scnprintf(sc->log_tag, sizeof(sc->log_tag), "[%d]",
-		  sc->cp_role == SC8541_ROLE_SLAVE ? 1 : 0);
+	mca_parse_dts_u32(np, "ic_role", &sc->ic_role, 0);
+	if (sc->ic_role == CP_ROLE_SLAVE)
+		strscpy(sc->log_tag, "[1]", sizeof(sc->log_tag));
+	else
+		strscpy(sc->log_tag, "[0]", sizeof(sc->log_tag));
 
-	sc->irq_gpio = of_get_named_gpio(node, "cp-int", 0);
+	sc->irq_gpio = of_get_named_gpio(np, "cp-int", 0);
 	if (sc->irq_gpio < 0) {
 		mca_log_err("%s failed to parse irq_gpio\n", sc->log_tag);
-		return -ENODEV;
+		return -EINVAL;
 	}
 
-	mca_parse_dts_u32(node, "bat-ovp-threshold", &sc->bat_ovp, 0x1194);
-	mca_parse_dts_u32(node, "bat-ovp-alarm-threshold", &sc->bat_ovp_alarm,
-			  0x1130);
-	mca_parse_dts_u32_array(node, "bus-ovp-threshold", sc->bus_ovp, 2);
-	mca_parse_dts_u32_array(node, "bus-ocp-threshold", sc->bus_ocp, 2);
-	mca_parse_dts_u32_array(node, "usb-ovp-threshold", sc->usb_ovp, 2);
-	sc->support_multiple_cp =
-		of_find_property(node, "support-multiple-cp", NULL);
-	mca_parse_dts_u32(node, "bus-ucp-fall-deglitch",
-			  &sc->bus_ucp_fall_deglitch, 0);
-	sc->support_wls = of_find_property(node, "support-wls", NULL);
+	mca_parse_dts_u32(np, "bat-ovp-threshold", &sc->cfg.bat_ovp_th, 4500);
+	mca_parse_dts_u32(np, "bat-ovp-alarm-threshold", &sc->cfg.bat_ovp_alarm_th, 4400);
+	mca_parse_dts_u32(np, "bus-ucp-fall-deglitch", &sc->cfg.bus_ucp_fall_deglitch, 150000);
+	mca_log_info("%s bat_ovp_th %d, bat_ovp_alarm_th %d, bus_ucp_fall_deglitch %d\n",
+		     sc->log_tag, sc->cfg.bat_ovp_th, sc->cfg.bat_ovp_alarm_th,
+		     sc->cfg.bus_ucp_fall_deglitch);
+
+	mca_parse_dts_u32_array(np, "bus-ovp-threshold", sc->cfg.bus_ovp_th, 2);
+	mca_log_info("%s bus_ovp [%d,%d,%d]\n",
+		     sc->log_tag, sc->cfg.bus_ovp_th[0], sc->cfg.bus_ovp_th[1], 0);
+
+	mca_parse_dts_u32_array(np, "bus-ocp-threshold", sc->cfg.bus_ocp_th, 2);
+	mca_log_info("%s bus_ocp [%d,%d,%d]\n",
+		     sc->log_tag, sc->cfg.bus_ocp_th[0], sc->cfg.bus_ocp_th[1], 0);
+
+	mca_parse_dts_u32_array(np, "usb-ovp-threshold", sc->cfg.usb_ovp_th, 2);
+	mca_log_info("%s bus_ocp [%d,%d,%d]\n",
+		     sc->log_tag, sc->cfg.usb_ovp_th[0], sc->cfg.usb_ovp_th[1], 0);
+
+	sc->support_wls = !!of_find_property(np, "support-wls", NULL);
 	mca_log_info("%s support-wls %d\n", sc->log_tag, sc->support_wls);
+
+	sc->support_multiple_cp = !!of_find_property(np, "support-multiple-cp", NULL);
+	mca_log_info("%s support-multiple-cp %d\n", sc->log_tag, sc->support_multiple_cp);
 
 	return 0;
 }
 
 static int sc8541_detect_device(struct sc8541_device *sc)
 {
-	u8 val = 0;
 	int ret;
+	u8 val = 0;
 
-	ret = sc8541_read_reg_locked(sc, SC8541_REG_DEVICE_ID, &val);
-	if (ret)
-		val = 0;
-	sc->device_id = val;
+	ret = sc8541_read_byte(sc, SC8541_REG_22, &val);
+	if (!ret)
+		sc->part_no = val;
+
 	mca_log_info("%s sucess read device id = %x\n", sc->log_tag, val);
-	if (val != SC8541_DEVICE_ID_VAL) {
+	if (val != SC8541_DEVICE_ID) {
 		mca_log_info("%s device_id is invalid\n", sc->log_tag);
 		return -ENODEV;
 	}
+
 	return 0;
 }
 
@@ -1059,43 +1259,40 @@ static int sc8541_register_irq(struct sc8541_device *sc)
 {
 	int ret;
 
-	ret = devm_gpio_request(sc->dev, sc->irq_gpio, sc->log_tag);
+	ret = devm_gpio_request(sc->dev, sc->irq_gpio, dev_name(sc->dev));
 	if (ret < 0) {
-		mca_log_info("%s failed to master request gpio\n", sc->log_tag);
+		mca_log_info(" %s failed to master request gpio\n", sc->log_tag);
 		return ret;
 	}
 
-	sc->irq = gpiod_to_irq(gpio_to_desc(sc->irq_gpio));
+	sc->irq = gpio_to_irq(sc->irq_gpio);
 	if (sc->irq < 0) {
 		mca_log_info("%s failed to master get gpio_irq\n", sc->log_tag);
-		return sc->irq;
+		return -EINVAL;
 	}
 
 	ret = request_threaded_irq(sc->irq, sc8541_int_isr, NULL,
 				   IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-				   sc->log_tag, sc);
+				   dev_name(sc->dev), sc);
 	if (ret < 0) {
 		mca_log_info("%s failed to master request irq\n", sc->log_tag);
 		return ret;
 	}
 
-	irq_set_irq_wake(sc->irq, 1);
+	enable_irq_wake(sc->irq);
 	return 0;
 }
 
-static void sc8541_register_platform(struct sc8541_device *sc)
-{
-	sc8541_update_bits(sc, SC8541_REG_0F, 0x80, 0);
-	platform_class_cp_register_ops(sc->cp_role, &sc8541_chg_ops, sc);
-}
-
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 9))
 static int sc8541_probe(struct i2c_client *client)
+#else
+static int sc8541_probe(struct i2c_client *client,
+			const struct i2c_device_id *id)
+#endif
 {
 	struct sc8541_device *sc;
-	int data = 0;
+	u8 mievent_data[8] = { 0 };
 	int ret;
-
-	mca_log_err("start\n");
 
 	sc = devm_kzalloc(&client->dev, sizeof(*sc), GFP_KERNEL);
 	if (!sc)
@@ -1104,56 +1301,62 @@ static int sc8541_probe(struct i2c_client *client)
 	sc->dev = &client->dev;
 	sc->client = client;
 	i2c_set_clientdata(client, sc);
+
 	mutex_init(&sc->i2c_rw_lock);
 	mutex_init(&sc->data_lock);
 	mutex_init(&sc->irq_complete);
-	sc->adc_scaled = 1;
+
+	sc->irq_waiting = false;
+	sc->resume_completed = true;
+	sc->adc_accuracy = true;
+	sc->ovpgate_en = true;
 
 	ret = sc8541_parse_dt(sc);
 	if (ret) {
-		mca_log_err("%s failed to parse DTS\n", sc->log_tag);
-		return ret;
+		mca_log_err(" %s failed to parse DTS\n", sc->log_tag);
+		return -1;
 	}
 
 	ret = sc8541_detect_device(sc);
 	if (ret) {
 		mca_log_err("No sc8541 device found!\n");
-		mca_charge_mievent_report(0x27, &data, 2);
+		if (!sc->support_multiple_cp)
+			mca_charge_mievent_report(59, mievent_data, 2);
 		return -ENODEV;
 	}
 
 	sc->chip_vendor = 0;
-	sc->present = true;
+	sc->resume_flag = 1;
 	INIT_DELAYED_WORK(&sc->irq_work, sc8541_irq_handler);
 
 	ret = sc8541_init_device(sc);
 	if (ret) {
 		mca_log_err("Failed to init device\n");
-		mca_charge_mievent_report(0x27, &data, 2);
+		if (ret != -EPROBE_DEFER)
+			mca_charge_mievent_report(59, mievent_data, 2);
 		return ret;
 	}
 
 	ret = sc8541_register_irq(sc);
 	if (ret) {
 		mca_log_err("%s failed to int irq\n", sc->log_tag);
-		return ret;
+		return -1;
 	}
 
 	sc8541_register_platform(sc);
 
-#ifdef CONFIG_DEBUG_FS
-	reg_info.address = 0;
-	reg_info.count = 1;
-	mca_debugfs_create_group(sc->cp_role ? "sc85xx_01" : "sc85xx_00",
-				 cp_debugfs_field_tbl, CP_DEBUGFS_ATTRS_SIZE,
-				 sc);
-#endif
-	sc->quick_revchg_ws = wakeup_source_register(
-		sc->dev,
-		sc->cp_role ? "sc8541_quick_revchg_slave" :
-			      "sc8541_quick_revchg");
+	sc->quick_revchg_ws = wakeup_source_register(sc->dev, "quick_revchg_wakelock");
+	if (!sc->quick_revchg_ws)
+		mca_log_err("Failed to register quick_revchg wake lock\n");
 
-	sc->probe_done = 1;
+	reg_info.address = SC8541_REG_00;
+	reg_info.count = 1;
+	sc->present = true;
+	mca_debugfs_create_group(sc->ic_role == CP_ROLE_SLAVE ? "sc85xx_01" : "sc85xx_00",
+				 cp_debugfs_field_tbl,
+				 ARRAY_SIZE(cp_debugfs_field_tbl), sc);
+
+	sc->probe_ok = 1;
 	mca_log_err("%s probe success %d\n", sc->log_tag, 0);
 	return 0;
 }
@@ -1162,31 +1365,36 @@ static void sc8541_remove(struct i2c_client *client)
 {
 	struct sc8541_device *sc = i2c_get_clientdata(client);
 
-	sc8541_update_bits(sc, SC8541_REG_23, SC8541_ADC_EN_MASK, 0);
-	sc->charging_active = 0;
+	sc8541_update_bits(sc, SC8541_REG_23, BIT(7), 0);
+	sc->adc_enabled = 0;
 }
 
 static void sc8541_shutdown(struct i2c_client *client)
 {
 	struct sc8541_device *sc = i2c_get_clientdata(client);
 
-	sc8541_update_bits(sc, SC8541_REG_23, SC8541_ADC_EN_MASK, 0);
+	sc8541_update_bits(sc, SC8541_REG_23, BIT(7), 0);
 	if (sc->support_wls) {
 		sc8541_update_bits(sc, SC8541_REG_10, 0x18, 0x10);
-		sc8541_update_bits(sc, SC8541_REG_10, 0x04, 0);
+		sc8541_update_bits(sc, SC8541_REG_10, BIT(2), 0);
+		mca_log_err("sc8541_enable_wdt %d\n", 1);
 	}
-	mca_log_err("sc8541_shutdown!\n");
-	sc->charging_active = 0;
+	mca_log_err("sc8541_shutdown!");
+	sc->adc_enabled = 0;
 }
 
 static int sc8541_suspend(struct device *dev)
 {
 	struct sc8541_device *sc = dev_get_drvdata(dev);
 
-	sc8541_update_bits(sc, SC8541_REG_23, SC8541_ADC_EN_MASK, 0);
-	sc->charging_active = 0;
-	sc->acdrv_init_done = 0;
-	mca_log_err("Suspend successfully!\n");
+	mutex_lock(&sc->irq_complete);
+	sc->resume_completed = false;
+	mutex_unlock(&sc->irq_complete);
+
+	sc8541_update_bits(sc, SC8541_REG_23, BIT(7), 0);
+	sc->adc_enabled = 0;
+	sc->resume_flag = 0;
+	mca_log_err("Suspend successfully!");
 	return 0;
 }
 
@@ -1195,11 +1403,16 @@ static int sc8541_resume(struct device *dev)
 	struct sc8541_device *sc = dev_get_drvdata(dev);
 
 	if (!sc) {
-		mca_log_err("sc get_i2c_client fail!\n");
-		return -EINVAL;
+		mca_log_err("sc get_i2c_client fail!");
+		return -1;
 	}
-	sc->acdrv_init_done = 1;
-	mca_log_err("Resume successfully!\n");
+
+	mutex_lock(&sc->irq_complete);
+	sc->resume_completed = true;
+	mutex_unlock(&sc->irq_complete);
+
+	sc->resume_flag = 1;
+	mca_log_err("Resume successfully!");
 	return 0;
 }
 
@@ -1207,10 +1420,9 @@ static int sc8541_suspend_noirq(struct device *dev)
 {
 	struct sc8541_device *sc = dev_get_drvdata(dev);
 
-	if (sc->resume_pending) {
-		pr_err_ratelimited(
-			"[sc8541] %s: Aborting suspend, an interrupt was detected while suspending\n",
-			__func__);
+	if (sc->irq_waiting) {
+		pr_err_ratelimited("[sc8541] %s: Aborting suspend, an interrupt was detected while suspending\n",
+				   __func__);
 		return -EBUSY;
 	}
 
@@ -1223,31 +1435,28 @@ static const struct dev_pm_ops sc8541_pm_ops = {
 	.suspend_noirq = sc8541_suspend_noirq,
 };
 
-static const struct of_device_id sc8541_of_match[] = {
+static const struct of_device_id sc8541_of_match_device_table[] = {
 	{ .compatible = "sc8541" },
 	{ .compatible = "sc8541_master" },
 	{ .compatible = "sc8541_slave" },
 	{},
 };
-MODULE_DEVICE_TABLE(of, sc8541_of_match);
-
-static const struct i2c_device_id sc8541_i2c_id[] = {
-	{ "sc8541", 0 },
-	{},
-};
+MODULE_DEVICE_TABLE(of, sc8541_of_match_device_table);
 
 static struct i2c_driver sc8541_driver = {
 	.driver = {
 		.name = "sc8541_charger_pump",
-		.of_match_table = sc8541_of_match,
+		.owner = THIS_MODULE,
+		.of_match_table = sc8541_of_match_device_table,
 		.pm = &sc8541_pm_ops,
 	},
 	.probe = sc8541_probe,
 	.remove = sc8541_remove,
 	.shutdown = sc8541_shutdown,
-	.id_table = sc8541_i2c_id,
 };
+
 module_i2c_driver(sc8541_driver);
 
 MODULE_DESCRIPTION("SC sc8541 Charge Pump Driver");
 MODULE_LICENSE("GPL v2");
+MODULE_AUTHOR("tianye9@xiaomi.com");
