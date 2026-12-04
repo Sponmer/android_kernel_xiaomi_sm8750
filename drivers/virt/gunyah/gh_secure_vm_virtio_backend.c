@@ -36,6 +36,7 @@
 #include "gh_secure_vm_virtio_backend.h"
 #include "hcall_virtio.h"
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/delay.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/gh_virtio_backend.h>
@@ -68,12 +69,16 @@ struct shared_memory {
 	u32 size;
 	u32 gunyah_label, shm_memparcel;
 	void *base;
+	dma_addr_t dma_handle;
+	bool assigned;
+	bool shared;
 };
 
 struct virt_machine {
 	struct list_head list;
 	char vm_name[GH_VM_FW_NAME_MAX];
 	int hyp_assign_done;
+	struct mutex shmem_lock;
 	struct device *dev;
 	struct shared_memory *shmem;
 	int shmem_entries;
@@ -832,6 +837,10 @@ note_shared_buffers(struct device_node *np, struct virt_machine *vm)
 			return -EINVAL;
 		}
 
+		if (idx && vm->is_static != of_property_read_bool(snp, "no-map")) {
+			of_node_put(snp);
+			return -EINVAL;
+		}
 		if (of_property_read_bool(snp, "no-map")) {
 			vm->is_static = true;
 			ret = of_address_to_resource(snp, 0, &vm->shmem[idx].r);
@@ -918,6 +927,65 @@ err:
 	return NULL;
 }
 
+/* Never release backing whose RM/SCM ownership has not returned to HLOS. */
+static void free_vm_shm(struct virt_machine *vm)
+{
+	int i;
+
+	if (vm->is_static)
+		return;
+	for (i = 0; i < vm->shmem_entries; i++) {
+		struct shared_memory *shmem = &vm->shmem[i];
+
+		if (!shmem->base || shmem->assigned || shmem->shared)
+			continue;
+		dma_free_coherent(vm->com_mem_dev, shmem->size, shmem->base,
+				  shmem->dma_handle);
+		shmem->base = NULL;
+		shmem->dma_handle = 0;
+		shmem->r.start = 0;
+		shmem->r.end = 0;
+	}
+}
+
+static int alloc_vm_shm(struct virt_machine *vm, unsigned int retry_ms)
+{
+	int i, attempt;
+
+	if (vm->is_static)
+		return 0;
+	if (!vm->com_mem_dev)
+		return -ENODEV;
+	for (i = 0; i < vm->shmem_entries; i++) {
+		struct shared_memory *shmem = &vm->shmem[i];
+
+		if (shmem->base)
+			continue;
+		if (!shmem->size)
+			goto fail;
+		for (attempt = 0; attempt < 10; attempt++) {
+			shmem->base = dma_alloc_coherent(vm->com_mem_dev, shmem->size,
+							 &shmem->dma_handle, GFP_KERNEL);
+			if (shmem->base)
+				break;
+			if (attempt < 9) {
+				if (retry_ms < 20)
+					usleep_range(retry_ms * 1000, retry_ms * 1000 + 500);
+				else
+					msleep(retry_ms);
+			}
+		}
+		if (!shmem->base)
+			goto fail;
+		shmem->r.start = dma_to_phys(vm->com_mem_dev, shmem->dma_handle);
+		shmem->r.end = shmem->r.start + shmem->size - 1;
+	}
+	return 0;
+fail:
+	free_vm_shm(vm);
+	return -ENOMEM;
+}
+
 static struct virt_machine *
 new_vm(struct device *dev, const char *vm_name, struct device_node *np)
 {
@@ -932,6 +1000,7 @@ new_vm(struct device *dev, const char *vm_name, struct device_node *np)
 
 	strscpy(vm->vm_name, vm_name, sizeof(vm->vm_name));
 	vm->dev = dev;
+	mutex_init(&vm->shmem_lock);
 	ret = note_shared_buffers(np, vm);
 	if (ret)
 		return NULL;
@@ -952,14 +1021,19 @@ new_vm(struct device *dev, const char *vm_name, struct device_node *np)
 				(void *)vm->shmem_addr, vm->shmem_size);
 	} else {
 		vm->com_mem_dev = gh_alloc_memdev(dev, "com_mem", 1);
-		if (!vm->com_mem_dev) {
+		if (!vm->com_mem_dev)
 			return NULL;
-		}
 
 		ret = of_property_read_u32(np, "shared-buffers-size", &size);
 		if (ret) {
 			dev_err(vm->dev, "%s: Invalid shared memory size for VM %s\n",
 					VIRTIO_PRINT_MARKER, vm_name);
+			device_unregister(vm->com_mem_dev);
+			return NULL;
+		}
+		ret = alloc_vm_shm(vm, 5);
+		if (ret) {
+			device_unregister(vm->com_mem_dev);
 			return NULL;
 		}
 
@@ -1079,6 +1153,9 @@ static void handle_probe_failure(const char *vm_name)
 	vm = find_vm_by_name(vm_name);
 	if (!vm)
 		goto done;
+	free_vm_shm(vm);
+	if (vm->com_mem_dev)
+		device_unregister(vm->com_mem_dev);
 	spin_lock(&vm_list_lock);
 	list_del(&vm->list);
 	spin_unlock(&vm_list_lock);
@@ -1128,12 +1205,19 @@ int gh_parse_virtio_properties(struct device *dev, const char *vm_name)
 int gh_virtio_backend_remove(const char *vm_name)
 {
 	struct virt_machine *vm;
+	int i;
 
 	vm = find_vm_by_name(vm_name);
 	if (!vm) {
 		pr_debug("%s: VM name %s not found\n", VIRTIO_PRINT_MARKER, vm_name);
 		return 0;
 	}
+	for (i = 0; i < vm->shmem_entries; i++)
+		if (vm->shmem[i].assigned || vm->shmem[i].shared)
+			return -EBUSY;
+	free_vm_shm(vm);
+	if (vm->com_mem_dev)
+		device_unregister(vm->com_mem_dev);
 	spin_lock(&vm_list_lock);
 	list_del(&vm->list);
 	spin_unlock(&vm_list_lock);
@@ -1172,52 +1256,54 @@ static int
 unshare_a_vm_buffer(gh_vmid_t self, gh_vmid_t peer, struct resource *r,
 		    struct shared_memory *shmem)
 {
-	u64 src_vmlist = BIT(self) | BIT(peer);
-	struct qcom_scm_vmperm dst_vmlist[1] = {{self,
-				PERM_READ | PERM_WRITE | PERM_EXEC}};
+	u64 src_vmlist = BIT_ULL(self) | BIT_ULL(peer);
+	struct qcom_scm_vmperm dst_vmlist[] = {
+		{self, PERM_READ | PERM_WRITE | PERM_EXEC}
+	};
 	int ret;
 
-	ret = ghd_rm_mem_reclaim(shmem->shm_memparcel, 0);
-	if (ret) {
-		pr_err("%s: gh_rm_mem_reclaim failed for handle %x addr=%llx size=%lld err=%d\n",
-			VIRTIO_PRINT_MARKER, shmem->shm_memparcel, r->start,
-			resource_size(r), ret);
-		return ret;
+	if (shmem->shared) {
+		ret = ghd_rm_mem_reclaim(shmem->shm_memparcel, 0);
+		if (ret)
+			return ret;
+		shmem->shared = false;
 	}
-
-	ret = qcom_scm_assign_mem(r->start, resource_size(r), &src_vmlist,
-				      dst_vmlist, ARRAY_SIZE(dst_vmlist));
-	if (ret)
-		pr_err("%s: qcom_scm_assign_mem failed for addr=%llx size=%lld err=%d\n",
-			VIRTIO_PRINT_MARKER, r->start, resource_size(r), ret);
-
-	return ret;
+	if (shmem->assigned) {
+		ret = qcom_scm_assign_mem(r->start, resource_size(r), &src_vmlist,
+					  dst_vmlist, ARRAY_SIZE(dst_vmlist));
+		if (ret)
+			return ret;
+		shmem->assigned = false;
+	}
+	shmem->shm_memparcel = 0;
+	return 0;
 }
 
 static int unshare_vm_buffers(struct virt_machine *vm, gh_vmid_t peer)
 {
-	int ret, i;
+	int ret = 0, i;
 	gh_vmid_t self_vmid;
 
-	if (!vm->hyp_assign_done)
-		return 0;
-
+	mutex_lock(&vm->shmem_lock);
+	vm->hyp_assign_done = 0;
 	ret = ghd_rm_get_vmid(GH_PRIMARY_VM, &self_vmid);
 	if (ret)
-		return ret;
-
-	for (i = 0; i < vm->shmem_entries; ++i) {
+		goto out;
+	if (self_vmid >= 64 || peer >= 64 || self_vmid == peer) {
+		ret = -EINVAL;
+		goto out;
+	}
+	for (i = 0; i < vm->shmem_entries; i++) {
 		ret = unshare_a_vm_buffer(self_vmid, peer, &vm->shmem[i].r,
-				&vm->shmem[i]);
+					 &vm->shmem[i]);
 		if (ret)
-			return ret;
-
-		if (!vm->is_static)
-			dma_free_coherent(vm->com_mem_dev, vm->shmem[i].size, vm->shmem[i].base,
-				phys_to_dma(vm->com_mem_dev, vm->shmem[i].r.start));
+			goto out;
 	}
 	vm->hyp_assign_done = 0;
-	return 0;
+out:
+	free_vm_shm(vm);
+	mutex_unlock(&vm->shmem_lock);
+	return ret;
 }
 
 static int share_a_vm_buffer(gh_vmid_t self, gh_vmid_t peer, int gunyah_label,
@@ -1253,6 +1339,7 @@ static int share_a_vm_buffer(gh_vmid_t self, gh_vmid_t peer, int gunyah_label,
 		return ret;
 	}
 
+	shmem->assigned = true;
 	acl->n_acl_entries = 2;
 	acl->acl_entries[0].vmid = (u16)self;
 	acl->acl_entries[0].perms = GH_RM_ACL_R | GH_RM_ACL_W;
@@ -1272,6 +1359,10 @@ static int share_a_vm_buffer(gh_vmid_t self, gh_vmid_t peer, int gunyah_label,
 				      src_vmlist, ARRAY_SIZE(src_vmlist)))
 			pr_err("%s: qcom_scm_assign_mem to re-assign addr=%llx size=%lld back to HLOS failed\n",
 			       VIRTIO_PRINT_MARKER, r->start, resource_size(r));
+		else
+			shmem->assigned = false;
+	} else {
+		shmem->shared = true;
 	}
 
 	kfree(acl);
@@ -1282,50 +1373,53 @@ static int share_a_vm_buffer(gh_vmid_t self, gh_vmid_t peer, int gunyah_label,
 
 static int share_vm_buffers(struct virt_machine *vm, gh_vmid_t peer)
 {
-	int i, j, ret;
+	int i, ret;
 	gh_vmid_t self_vmid;
-	dma_addr_t dma_handle;
 
+	mutex_lock(&vm->shmem_lock);
+	if (vm->hyp_assign_done) {
+		ret = 0;
+		goto out;
+	}
+	/* A failed reclaim must be retried before granting the regions again. */
+	for (i = 0; i < vm->shmem_entries; i++) {
+		if (vm->shmem[i].assigned || vm->shmem[i].shared) {
+			ret = -EBUSY;
+			goto out;
+		}
+	}
 	ret = ghd_rm_get_vmid(GH_PRIMARY_VM, &self_vmid);
 	if (ret)
-		return ret;
-
-	for (i = 0; i < vm->shmem_entries; ++i) {
-		if (!vm->is_static) {
-			vm->shmem[i].base = dma_alloc_coherent(vm->com_mem_dev, vm->shmem[i].size,
-				&dma_handle, GFP_KERNEL);
-			if (!vm->shmem[i].base) {
-				i--;
-				j = i;
-				ret = -ENOMEM;
-				goto unshare;
-			}
-
-			vm->shmem[i].r.start = dma_to_phys(vm->com_mem_dev, dma_handle);
-			vm->shmem[i].r.end = vm->shmem[i].r.start + vm->shmem[i].size - 1;
-		}
-
+		goto out;
+	if (self_vmid >= 64 || peer >= 64 || self_vmid == peer) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = alloc_vm_shm(vm, 50);
+	if (ret)
+		goto out;
+	for (i = 0; i < vm->shmem_entries; i++) {
 		ret = share_a_vm_buffer(self_vmid, peer, vm->shmem[i].gunyah_label,
-				&vm->shmem[i].r, &vm->shmem[i].shm_memparcel, &vm->shmem[i]);
-		if (ret) {
-			j = i;
-			i--;
+				       &vm->shmem[i].r, &vm->shmem[i].shm_memparcel,
+				       &vm->shmem[i]);
+		if (ret)
 			goto unshare;
-		}
 	}
-
 	vm->hyp_assign_done = 1;
-	return 0;
-
+	goto out;
 unshare:
-	for (; i >= 0; --i)
-		unshare_a_vm_buffer(self_vmid, peer, &vm->shmem[i].r, &vm->shmem[i]);
-	if (!vm->is_static) {
-		for (; j >= 0; --j)
-			dma_free_coherent(vm->com_mem_dev, vm->shmem[j].size, vm->shmem[j].base,
-				phys_to_dma(vm->com_mem_dev, vm->shmem[j].r.start));
-	}
+	for (; i >= 0; i--) {
+		int cleanup_ret;
 
+		cleanup_ret = unshare_a_vm_buffer(self_vmid, peer, &vm->shmem[i].r,
+						 &vm->shmem[i]);
+		if (cleanup_ret)
+			dev_err(vm->dev, "Retaining VM buffer %d after reclaim failure %d\n",
+				 i, cleanup_ret);
+	}
+	free_vm_shm(vm);
+out:
+	mutex_unlock(&vm->shmem_lock);
 	return ret;
 }
 

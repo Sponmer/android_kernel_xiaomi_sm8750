@@ -24,6 +24,7 @@
 struct gh_msgq_cap_table;
 
 struct gh_msgq_desc {
+	bool cancelled;
 	int label;
 	struct gh_msgq_cap_table *cap_table;
 };
@@ -176,6 +177,9 @@ static int gh_msgq_recv_state(void *msgq_client_desc,
 	if (buff_size > GH_MSGQ_MAX_MSG_SIZE_BYTES)
 		return -E2BIG;
 
+	if (READ_ONCE(client_desc->cancelled))
+		return -ESHUTDOWN;
+
 	if (client_desc->cap_table == NULL)
 		return -EAGAIN;
 
@@ -200,10 +204,15 @@ static int gh_msgq_recv_state(void *msgq_client_desc,
 
 	spin_unlock(&cap_table_entry->cap_entry_lock);
 
-	ret = wait_event_state(cap_table_entry->rx_wq,
-				cap_table_entry->rx_cap_id != GH_CAPID_INVAL, state);
-	if (ret)
-		return ret;
+	if (!(flags & GH_MSGQ_NONBLOCK)) {
+		ret = wait_event_state(cap_table_entry->rx_wq,
+			READ_ONCE(client_desc->cancelled) ||
+			READ_ONCE(cap_table_entry->rx_cap_id) != GH_CAPID_INVAL, state);
+		if (ret)
+			return ret;
+	}
+	if (READ_ONCE(client_desc->cancelled))
+		return -ESHUTDOWN;
 
 	spin_lock(&cap_table_entry->cap_entry_lock);
 
@@ -217,17 +226,23 @@ static int gh_msgq_recv_state(void *msgq_client_desc,
 	spin_unlock(&cap_table_entry->cap_entry_lock);
 
 	do {
-		if (cap_table_entry->rx_empty && (flags & GH_MSGQ_NONBLOCK))
+		if (READ_ONCE(client_desc->cancelled))
+			return -ESHUTDOWN;
+		if (READ_ONCE(cap_table_entry->rx_empty) && (flags & GH_MSGQ_NONBLOCK))
 			return -EAGAIN;
-
-		ret = wait_event_state(cap_table_entry->rx_wq,
-					!cap_table_entry->rx_empty, state);
-		if (ret)
-			return ret;
+		if (!(flags & GH_MSGQ_NONBLOCK)) {
+			ret = wait_event_state(cap_table_entry->rx_wq,
+				READ_ONCE(client_desc->cancelled) ||
+				!READ_ONCE(cap_table_entry->rx_empty), state);
+			if (ret)
+				return ret;
+		}
+		if (READ_ONCE(client_desc->cancelled))
+			return -ESHUTDOWN;
 
 		ret = __gh_msgq_recv(cap_table_entry, buff, buff_size,
 					recv_size, flags);
-	} while (ret == -EAGAIN);
+	} while (ret == -EAGAIN && !(flags & GH_MSGQ_NONBLOCK));
 
 	if (!ret)
 		print_hex_dump_debug(__func__, DUMP_PREFIX_OFFSET,
@@ -350,6 +365,9 @@ int gh_msgq_send(void *msgq_client_desc,
 	if (size > GH_MSGQ_MAX_MSG_SIZE_BYTES)
 		return -E2BIG;
 
+	if (READ_ONCE(client_desc->cancelled))
+		return -ESHUTDOWN;
+
 	if (client_desc->cap_table == NULL)
 		return -EAGAIN;
 
@@ -374,9 +392,13 @@ int gh_msgq_send(void *msgq_client_desc,
 
 	spin_unlock(&cap_table_entry->cap_entry_lock);
 
-	if (wait_event_interruptible(cap_table_entry->tx_wq,
-				cap_table_entry->tx_cap_id != GH_CAPID_INVAL))
+	if (!(flags & GH_MSGQ_NONBLOCK) &&
+	    wait_event_interruptible(cap_table_entry->tx_wq,
+		READ_ONCE(client_desc->cancelled) ||
+		READ_ONCE(cap_table_entry->tx_cap_id) != GH_CAPID_INVAL))
 		return -ERESTARTSYS;
+	if (READ_ONCE(client_desc->cancelled))
+		return -ESHUTDOWN;
 
 	spin_lock(&cap_table_entry->cap_entry_lock);
 
@@ -390,15 +412,20 @@ int gh_msgq_send(void *msgq_client_desc,
 	spin_unlock(&cap_table_entry->cap_entry_lock);
 
 	do {
-		if (cap_table_entry->tx_full && (flags & GH_MSGQ_NONBLOCK))
+		if (READ_ONCE(client_desc->cancelled))
+			return -ESHUTDOWN;
+		if (READ_ONCE(cap_table_entry->tx_full) && (flags & GH_MSGQ_NONBLOCK))
 			return -EAGAIN;
-
-		if (wait_event_interruptible(cap_table_entry->tx_wq,
-					!cap_table_entry->tx_full))
+		if (!(flags & GH_MSGQ_NONBLOCK) &&
+		    wait_event_interruptible(cap_table_entry->tx_wq,
+			READ_ONCE(client_desc->cancelled) ||
+			!READ_ONCE(cap_table_entry->tx_full)))
 			return -ERESTARTSYS;
+		if (READ_ONCE(client_desc->cancelled))
+			return -ESHUTDOWN;
 
 		ret = __gh_msgq_send(cap_table_entry, buff, size, flags);
-	} while (ret == -EAGAIN);
+	} while (ret == -EAGAIN && !(flags & GH_MSGQ_NONBLOCK));
 
 	return ret;
 err:
@@ -470,6 +497,35 @@ void *gh_msgq_register(int label)
 	return client_desc;
 }
 EXPORT_SYMBOL_GPL(gh_msgq_register);
+
+/**
+ * gh_msgq_cancel - Permanently cancel IO on a registered message queue client
+ * @msgq_client_desc: Live descriptor returned by gh_msgq_register()
+ *
+ * Wakes blocked send/receive waiters without freeing the descriptor. Callers
+ * must retain it until all IO users have exited before gh_msgq_unregister().
+ * A hypercall already in progress may still finish; this is not an IO drain.
+ */
+int gh_msgq_cancel(void *msgq_client_desc)
+{
+	struct gh_msgq_desc *client_desc = msgq_client_desc;
+	struct gh_msgq_cap_table *entry;
+
+	if (IS_ERR_OR_NULL(client_desc) || !client_desc->cap_table)
+		return -EINVAL;
+	entry = client_desc->cap_table;
+	spin_lock(&entry->cap_entry_lock);
+	if (entry->client_desc != client_desc) {
+		spin_unlock(&entry->cap_entry_lock);
+		return -EINVAL;
+	}
+	WRITE_ONCE(client_desc->cancelled, true);
+	spin_unlock(&entry->cap_entry_lock);
+	wake_up_all(&entry->tx_wq);
+	wake_up_all(&entry->rx_wq);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(gh_msgq_cancel);
 
 /**
  * gh_msgq_unregister: Unregister as a client to the use the message queue

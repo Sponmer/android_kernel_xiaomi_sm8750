@@ -22,6 +22,7 @@
 #include <linux/fs.h>
 #include <linux/of.h>
 #include <linux/mm.h>
+#include <linux/delay.h>
 #include <linux/cpu.h>
 #include <linux/workqueue.h>
 #include <soc/qcom/secure_buffer.h>
@@ -43,6 +44,8 @@ struct gh_sec_vm_dev {
 	struct device *dev;
 	bool system_vm;
 	bool keep_running;
+	dma_addr_t dma_handle;
+	bool fw_in_use;
 	phys_addr_t fw_phys;
 	void *fw_virt;
 	ssize_t fw_size;
@@ -357,53 +360,69 @@ release_fw:
 	return ret;
 }
 
-static int gh_sec_vm_loader_load_fw(struct gh_sec_vm_dev *vm_dev,
-							struct gh_vm *vm)
+/* Keep the DMA handle returned by allocation; PA need not encode that handle. */
+static void gh_sec_vm_free_fw(struct gh_sec_vm_dev *vm_dev)
 {
-	enum gh_vm_names vm_name;
-	dma_addr_t dma_handle;
-	struct device *dev;
-	int ret = 0;
-	void *virt;
+	if (vm_dev->is_static || !vm_dev->fw_virt || vm_dev->fw_in_use)
+		return;
+	dma_free_coherent(vm_dev->dev, vm_dev->fw_size, vm_dev->fw_virt,
+			  vm_dev->dma_handle);
+	vm_dev->fw_virt = NULL;
+	vm_dev->dma_handle = 0;
+	vm_dev->fw_phys = 0;
+}
 
-	dev = vm_dev->dev;
+static int gh_sec_vm_alloc_fw(struct gh_sec_vm_dev *vm_dev)
+{
+	int attempt;
 
-	vm_name = get_gh_vm_name(vm_dev->vm_name);
-
-	if (!vm_dev->is_static) {
-		virt = dma_alloc_coherent(dev, vm_dev->fw_size, &dma_handle,
-				GFP_KERNEL);
-		if (!virt) {
-			ret = -ENOMEM;
-			dev_err(dev, "Couldn't allocate cma memory for %s %d\n",
-						vm_dev->vm_name, ret);
-			return ret;
+	if (vm_dev->is_static || vm_dev->fw_virt)
+		return 0;
+	for (attempt = 0; attempt < 10; attempt++) {
+		vm_dev->fw_virt = dma_alloc_coherent(vm_dev->dev, vm_dev->fw_size,
+						    &vm_dev->dma_handle, GFP_KERNEL);
+		if (vm_dev->fw_virt) {
+			vm_dev->fw_phys = dma_to_phys(vm_dev->dev, vm_dev->dma_handle);
+			return 0;
 		}
-
-		vm_dev->fw_virt = virt;
-		vm_dev->fw_phys = dma_to_phys(dev, dma_handle);
+		if (attempt < 9)
+			usleep_range(5000, 5500);
 	}
+	vm_dev->dma_handle = 0;
+	return -ENOMEM;
+}
 
+static int gh_sec_vm_loader_load_fw(struct gh_sec_vm_dev *vm_dev,
+				  struct gh_vm *vm)
+{
+	enum gh_vm_names vm_name = get_gh_vm_name(vm_dev->vm_name);
+	gh_vmid_t vmid = GH_VMID_INVAL;
+	int ret;
+
+	if (vm_name == GH_VM_MAX)
+		return -EINVAL;
+	if (vm_dev->fw_in_use)
+		return -EBUSY;
+	ret = ghd_rm_get_vmid(vm_name, &vmid);
+	/* This RM returns -EINVAL for an unallocated, otherwise valid VM name. */
+	if (ret && ret != -EINVAL)
+		return ret;
+	if (!ret && vmid != GH_VMID_INVAL)
+		return -EBUSY;
+
+	ret = gh_sec_vm_alloc_fw(vm_dev);
+	if (ret)
+		return ret;
 	ret = gh_rm_vm_alloc_vmid(vm_name, &vm_dev->vmid);
 	if (ret < 0) {
-		dev_err(dev, "Couldn't allocate VMID for %s %d\n",
-						vm_dev->vm_name, ret);
-		if (!vm_dev->is_static)
-			dma_free_coherent(dev, vm_dev->fw_size, virt, dma_handle);
+		gh_sec_vm_free_fw(vm_dev);
 		return ret;
 	}
-
+	/* Retain backing on load failure: firmware may already have granted it. */
+	vm_dev->fw_in_use = true;
 	vm->status.vm_status = GH_RM_VM_STATUS_LOAD;
 	vm->vmid = vm_dev->vmid;
-
-	ret = gh_vm_loader_sec_load(vm_dev, vm);
-	if (ret) {
-		dev_err(dev, "Loading Secure VM %s failed %d\n",
-						vm_dev->vm_name, ret);
-		return ret;
-	}
-
-	return ret;
+	return gh_vm_loader_sec_load(vm_dev, vm);
 }
 
 long gh_vm_ioctl_get_fw_resv_mem_size(struct gh_vm *vm, unsigned long arg)
@@ -625,7 +644,6 @@ long gh_vm_ioctl_get_fw_name(struct gh_vm *vm, unsigned long arg)
 int gh_secure_vm_loader_reclaim_fw(struct gh_vm *vm)
 {
 	struct gh_sec_vm_dev *sec_vm_dev;
-	struct device *dev;
 	char *fw_name;
 	int ret = 0;
 
@@ -636,15 +654,14 @@ int gh_secure_vm_loader_reclaim_fw(struct gh_vm *vm)
 		return -EINVAL;
 	}
 
-	dev = sec_vm_dev->dev;
 	if (!sec_vm_dev->system_vm)
 		gh_reclaim_user_mem(vm);
 
 	ret = gh_reclaim_mem(vm, sec_vm_dev->fw_phys,
 			sec_vm_dev->fw_size, sec_vm_dev->system_vm);
-	if (!ret && !sec_vm_dev->is_static) {
-		dma_free_coherent(dev, sec_vm_dev->fw_size, sec_vm_dev->fw_virt,
-			phys_to_dma(dev, sec_vm_dev->fw_phys));
+	if (!ret) {
+		sec_vm_dev->fw_in_use = false;
+		gh_sec_vm_free_fw(sec_vm_dev);
 	}
 
 	return ret;
@@ -691,6 +708,9 @@ static int gh_vm_loader_mem_probe(struct gh_sec_vm_dev *sec_vm_dev)
 		}
 
 		sec_vm_dev->fw_size = rmem->size;
+		ret = gh_sec_vm_alloc_fw(sec_vm_dev);
+		if (ret)
+			goto err_of_node_put;
 	} else {
 		sec_vm_dev->is_static = true;
 		ret = of_address_to_resource(node, 0, &res);
@@ -714,6 +734,7 @@ static int gh_vm_loader_mem_probe(struct gh_sec_vm_dev *sec_vm_dev)
 		sec_vm_dev->fw_size = size;
 	}
 
+	of_node_put(node);
 	node = of_parse_phandle(dev->of_node, "ext-region", 0);
 	if (node) {
 		ret = of_address_to_resource(node, 0, &res);
@@ -743,6 +764,14 @@ static int gh_vm_loader_mem_probe(struct gh_sec_vm_dev *sec_vm_dev)
 
 err_of_node_put:
 	of_node_put(node);
+	if (ret) {
+		if (sec_vm_dev->is_static && sec_vm_dev->fw_virt)
+			memunmap(sec_vm_dev->fw_virt);
+		else {
+			gh_sec_vm_free_fw(sec_vm_dev);
+			of_reserved_mem_device_release(dev);
+		}
+	}
 	return ret;
 }
 
@@ -833,7 +862,12 @@ static int gh_secure_vm_loader_probe(struct platform_device *pdev)
 	return 0;
 
 err_unmap_fw:
-	memunmap(sec_vm_dev->fw_virt);
+	if (sec_vm_dev->is_static)
+		memunmap(sec_vm_dev->fw_virt);
+	else {
+		gh_sec_vm_free_fw(sec_vm_dev);
+		of_reserved_mem_device_release(dev);
+	}
 	return ret;
 }
 
@@ -849,8 +883,12 @@ static int gh_secure_vm_loader_remove(struct platform_device *pdev)
 
 	if (sec_vm_dev->is_static)
 		memunmap(sec_vm_dev->fw_virt);
-	else
+	else if (!sec_vm_dev->fw_in_use) {
+		gh_sec_vm_free_fw(sec_vm_dev);
 		of_reserved_mem_device_release(&pdev->dev);
+	} else {
+		dev_warn(&pdev->dev, "Retaining firmware memory for active VM\n");
+	}
 
 	return gh_virtio_backend_remove(sec_vm_dev->vm_name);
 }
