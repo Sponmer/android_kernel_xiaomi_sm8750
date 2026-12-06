@@ -1179,18 +1179,6 @@ ssize_t tmc_etr_get_sysfs_trace(struct tmc_drvdata *drvdata,
 	return tmc_etr_buf_get_data(etr_buf, offset, actual, bufpp);
 }
 
-static struct etr_buf *
-tmc_etr_setup_sysfs_buf(struct tmc_drvdata *drvdata)
-{
-	if (drvdata->out_mode == TMC_ETR_OUT_MODE_USB &&
-		drvdata->usb_data->usb_mode == TMC_ETR_USB_SW)
-		return tmc_alloc_etr_buf(drvdata, TMC_ETR_SW_USB_BUF_SIZE,
-				0, cpu_to_node(0), NULL);
-	else
-		return tmc_alloc_etr_buf(drvdata, drvdata->size,
-				 0, cpu_to_node(0), NULL);
-}
-
 static void
 tmc_etr_free_sysfs_buf(struct etr_buf *buf)
 {
@@ -1252,42 +1240,51 @@ void tmc_etr_disable_hw(struct tmc_drvdata *drvdata)
 
 static struct etr_buf *tmc_etr_get_sysfs_buffer(struct coresight_device *csdev)
 {
-	int ret = 0;
 	struct tmc_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
-	struct etr_buf *sysfs_buf = NULL, *new_buf = NULL, *free_buf = NULL;
+	struct etr_buf *buf, *new_buf = NULL, *free_buf = NULL;
+	unsigned long flags;
+	ssize_t size;
 
-	/*
-	 * If we are enabling the ETR from disabled state, we need to make
-	 * sure we have a buffer with the right size. The etr_buf is not reset
-	 * immediately after we stop the tracing in SYSFS mode as we wait for
-	 * the user to collect the data. We may be able to reuse the existing
-	 * buffer, provided the size matches. Any allocation has to be done
-	 * with the lock released.
-	 */
-	if ((drvdata->out_mode == TMC_ETR_OUT_MODE_MEM)
-		|| (drvdata->out_mode == TMC_ETR_OUT_MODE_USB &&
-			drvdata->usb_data->usb_mode ==
-			TMC_ETR_USB_SW)) {
-		sysfs_buf = READ_ONCE(drvdata->sysfs_buf);
-		if (!sysfs_buf || (drvdata->out_mode == TMC_ETR_OUT_MODE_MEM
-					&& sysfs_buf->size != drvdata->size)
-					|| (drvdata->out_mode == TMC_ETR_OUT_MODE_USB
-					&& drvdata->usb_data->usb_mode == TMC_ETR_USB_SW
-					&&  sysfs_buf->size != TMC_ETR_SW_USB_BUF_SIZE)) {
-
-			/* Allocate memory with the locks released */
-			free_buf = new_buf = tmc_etr_setup_sysfs_buf(drvdata);
-			if (IS_ERR(new_buf))
-				return new_buf;
-			free_buf = sysfs_buf;
-			drvdata->sysfs_buf = new_buf;
-		}
+	spin_lock_irqsave(&drvdata->spinlock, flags);
+retry:
+	buf = drvdata->sysfs_buf;
+	/* An active sysfs session must keep the buffer in use by the ETR. */
+	if (drvdata->mode == CS_MODE_SYSFS)
+		goto out;
+	if (drvdata->reading || drvdata->mode == CS_MODE_PERF || drvdata->busy) {
+		buf = ERR_PTR(-EBUSY);
+		goto out;
 	}
 
-	if (free_buf)
-		tmc_etr_free_sysfs_buf(free_buf);
+	if (drvdata->out_mode == TMC_ETR_OUT_MODE_MEM)
+		size = drvdata->size;
+	else if (drvdata->out_mode == TMC_ETR_OUT_MODE_USB &&
+		 drvdata->usb_data->usb_mode == TMC_ETR_USB_SW)
+		size = TMC_ETR_SW_USB_BUF_SIZE;
+	else
+		goto out;
 
-	return ret ? ERR_PTR(ret) : drvdata->sysfs_buf;
+	if (buf && buf->size == size)
+		goto out;
+	if (!new_buf || new_buf->size != size) {
+		spin_unlock_irqrestore(&drvdata->spinlock, flags);
+		tmc_etr_free_sysfs_buf(new_buf);
+		new_buf = tmc_alloc_etr_buf(drvdata, size, 0, cpu_to_node(0), NULL);
+		if (IS_ERR(new_buf))
+			return new_buf;
+		spin_lock_irqsave(&drvdata->spinlock, flags);
+		goto retry;
+	}
+
+	free_buf = buf;
+	buf = new_buf;
+	drvdata->sysfs_buf = new_buf;
+	new_buf = NULL;
+out:
+	spin_unlock_irqrestore(&drvdata->spinlock, flags);
+	tmc_etr_free_sysfs_buf(new_buf);
+	tmc_etr_free_sysfs_buf(free_buf);
+	return buf;
 }
 
 static int tmc_enable_etr_sink_sysfs(struct coresight_device *csdev)
@@ -1295,33 +1292,21 @@ static int tmc_enable_etr_sink_sysfs(struct coresight_device *csdev)
 	int ret = 0;
 	unsigned long flags;
 	struct tmc_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
-	struct etr_buf *sysfs_buf = NULL;
-
-
-	spin_lock_irqsave(&drvdata->spinlock, flags);
-	/*
-	 * In sysFS mode we can have multiple writers per sink.  Since this
-	 * sink is already enabled no memory is needed and the HW need not be
-	 * touched, even if the buffer size has changed.
-	 */
-	if (drvdata->mode == CS_MODE_SYSFS) {
-		atomic_inc(&csdev->refcnt);
-		goto unlock_out;
-	}
-
-	if (drvdata->reading || drvdata->mode == CS_MODE_PERF ||
-		drvdata->busy) {
-		ret = -EBUSY;
-		goto unlock_out;
-	}
-	spin_unlock_irqrestore(&drvdata->spinlock, flags);
-
-	sysfs_buf = tmc_etr_get_sysfs_buffer(csdev);
+	struct etr_buf *sysfs_buf = tmc_etr_get_sysfs_buffer(csdev);
 
 	if (IS_ERR(sysfs_buf))
 		return PTR_ERR(sysfs_buf);
 
 	spin_lock_irqsave(&drvdata->spinlock, flags);
+	/* Allocation dropped the lock, so check who owns the sink again. */
+	if (drvdata->mode == CS_MODE_SYSFS) {
+		atomic_inc(&csdev->refcnt);
+		goto unlock_out;
+	}
+	if (drvdata->reading || drvdata->mode == CS_MODE_PERF || drvdata->busy) {
+		ret = -EBUSY;
+		goto unlock_out;
+	}
 
 	if ((drvdata->out_mode == TMC_ETR_OUT_MODE_MEM) ||
 		(drvdata->out_mode == TMC_ETR_OUT_MODE_USB &&
