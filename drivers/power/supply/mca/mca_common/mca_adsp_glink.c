@@ -52,13 +52,22 @@ struct mca_adsp_glink_notify_msg {
 	u8 data[MCA_ADSP_PROP_DATA_LEN];
 } __packed;
 
+#define MCA_ADSP_PROP_USB_REAL_TYPE 0x2000c
+#define MCA_ADSP_PROP_PD_SUSPEND_LEGACY 0x21026
+#define MCA_ADSP_PROP_PD_ZIMI_LEGACY 0x21027
+#define MCA_ADSP_PROP_PD_SUSPEND_OS4_0_3 0x21029
+#define MCA_ADSP_PROP_PD_ZIMI_OS4_0_3 0x2102a
+
 struct mca_adsp_glink_dev {
 	struct device *dev;
 	struct pmic_glink_client *client;
 	struct mutex rw_lock;
+	struct mutex abi_lock;
 	struct completion ack;
 	int glink_state;
+	int abi_ver;
 	struct work_struct sync_work;
+	struct work_struct abi_probe_work;
 	u32 cur_property_id;
 	int retcode;
 	u32 seq;
@@ -445,8 +454,117 @@ static void mca_adsp_glink_notify_state(bool up)
 	srcu_read_unlock(&glink_ops_srcu, idx);
 }
 
+static enum mca_adsp_abi_ver
+mca_adsp_glink_probe_abi(struct mca_adsp_glink_dev *mca)
+{
+	int ver, rc_common, rc_new_a, rc_new_b, rc_old_a, rc_old_b;
+	u32 val = 0;
+
+	ver = READ_ONCE(mca->abi_ver);
+	if (ver != MCA_ADSP_ABI_UNKNOWN)
+		return ver;
+
+	if (READ_ONCE(mca->glink_state) == 0)
+		return MCA_ADSP_ABI_UNKNOWN;
+
+	mutex_lock(&mca->abi_lock);
+	ver = READ_ONCE(mca->abi_ver);
+	if (ver != MCA_ADSP_ABI_UNKNOWN || READ_ONCE(mca->glink_state) == 0) {
+		mutex_unlock(&mca->abi_lock);
+		return ver;
+	}
+
+	/* Verify transport health with a property common to all firmware versions. */
+	rc_common = mca_adsp_glink_read_prop(MCA_ADSP_PROP_USB_REAL_TYPE, &val,
+					     sizeof(val));
+	if (rc_common < 0) {
+		mutex_unlock(&mca->abi_lock);
+		return MCA_ADSP_ABI_UNKNOWN;
+	}
+
+	/*
+	 * OS4.0.3.0+ shifted PD properties up by 3, placing SUSPEND_SUPPORT and
+	 * ZIMI_CYPRESS at 0x21029/0x2102a (beyond the pre-4.0.3.0 table end).
+	 */
+	rc_new_a = mca_adsp_glink_read_prop(MCA_ADSP_PROP_PD_SUSPEND_OS4_0_3,
+					    &val, sizeof(val));
+	if (rc_new_a == 0) {
+		ver = MCA_ADSP_ABI_OS4_0_3;
+		goto resolved;
+	}
+
+	rc_new_b = mca_adsp_glink_read_prop(MCA_ADSP_PROP_PD_ZIMI_OS4_0_3,
+					    &val, sizeof(val));
+	if (rc_new_b == 0) {
+		ver = MCA_ADSP_ABI_OS4_0_3;
+		goto resolved;
+	}
+
+	/* Only classify as legacy when firmware explicitly rejected both new IDs. */
+	if (rc_new_a > 0 && rc_new_b > 0) {
+		rc_old_a = mca_adsp_glink_read_prop(
+			MCA_ADSP_PROP_PD_SUSPEND_LEGACY, &val, sizeof(val));
+		rc_old_b = mca_adsp_glink_read_prop(
+			MCA_ADSP_PROP_PD_ZIMI_LEGACY, &val, sizeof(val));
+		if (rc_old_a == 0 || rc_old_b == 0) {
+			ver = MCA_ADSP_ABI_LEGACY;
+			goto resolved;
+		}
+	}
+
+	mutex_unlock(&mca->abi_lock);
+	return MCA_ADSP_ABI_UNKNOWN;
+
+resolved:
+	WRITE_ONCE(mca->abi_ver, ver);
+	mutex_unlock(&mca->abi_lock);
+	mca_log_info("detected ADSP charging ABI: %s\n",
+		     ver == MCA_ADSP_ABI_LEGACY ? "pre-OS4.0.3.0 legacy" :
+						  "OS4.0.3.0+");
+	return ver;
+}
+
+enum mca_adsp_abi_ver mca_adsp_glink_get_abi_ver(void)
+{
+	guard(srcu)(&glink_dev_srcu);
+	struct mca_adsp_glink_dev *mca =
+		srcu_dereference(g_mca_adsp_glink, &glink_dev_srcu);
+
+	if (!mca)
+		return MCA_ADSP_ABI_UNKNOWN;
+
+	return mca_adsp_glink_probe_abi(mca);
+}
+EXPORT_SYMBOL(mca_adsp_glink_get_abi_ver);
+
+/* Lock-free cached query safe from glink RX notification callbacks. */
+bool mca_adsp_glink_is_legacy_abi(void)
+{
+	guard(srcu)(&glink_dev_srcu);
+	struct mca_adsp_glink_dev *mca =
+		srcu_dereference(g_mca_adsp_glink, &glink_dev_srcu);
+
+	if (!mca)
+		return false;
+
+	return READ_ONCE(mca->abi_ver) == MCA_ADSP_ABI_LEGACY;
+}
+EXPORT_SYMBOL(mca_adsp_glink_is_legacy_abi);
+
+static void mca_adsp_glink_abi_probe_work(struct work_struct *work)
+{
+	struct mca_adsp_glink_dev *mca =
+		container_of(work, struct mca_adsp_glink_dev, abi_probe_work);
+
+	mca_adsp_glink_probe_abi(mca);
+}
+
 static void mca_adsp_glink_sync_work(struct work_struct *work)
 {
+	struct mca_adsp_glink_dev *mca =
+		container_of(work, struct mca_adsp_glink_dev, sync_work);
+
+	mca_adsp_glink_probe_abi(mca);
 	mca_adsp_glink_notify_state(true);
 }
 
@@ -455,10 +573,12 @@ static void mca_adsp_glink_state_cb(void *priv, enum pmic_glink_state state)
 	struct mca_adsp_glink_dev *mca = priv;
 
 	WRITE_ONCE(mca->glink_state, state);
-	if (state == PMIC_GLINK_STATE_UP)
+	if (state == PMIC_GLINK_STATE_UP) {
 		queue_work(system_wq, &mca->sync_work);
-	else
+	} else {
+		WRITE_ONCE(mca->abi_ver, MCA_ADSP_ABI_UNKNOWN);
 		mca_adsp_glink_notify_state(false);
+	}
 }
 
 static int mca_adsp_glink_probe(struct platform_device *pdev)
@@ -478,9 +598,12 @@ static int mca_adsp_glink_probe(struct platform_device *pdev)
 	mca->dev = &pdev->dev;
 	mca->cur_property_id = 0xffffffff;
 	mutex_init(&mca->rw_lock);
+	mutex_init(&mca->abi_lock);
 	init_completion(&mca->ack);
 	mca->glink_state = 1;
+	mca->abi_ver = MCA_ADSP_ABI_UNKNOWN;
 	INIT_WORK(&mca->sync_work, mca_adsp_glink_sync_work);
+	INIT_WORK(&mca->abi_probe_work, mca_adsp_glink_abi_probe_work);
 
 	client_data.name = "mca_adap_glink";
 	client_data.id = MCA_ADSP_GLINK_OWNER;
@@ -499,6 +622,7 @@ static int mca_adsp_glink_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mca);
 	rcu_assign_pointer(g_mca_adsp_glink, mca);
+	queue_work(system_wq, &mca->abi_probe_work);
 	mca_log_err("probe ok\n");
 	return 0;
 }
@@ -518,6 +642,7 @@ static int mca_adsp_glink_remove(struct platform_device *pdev)
 	ret = pmic_glink_unregister_client(mca->client);
 	if (ret)
 		mca_log_err("cannot unregister glink client: %d\n", ret);
+	cancel_work_sync(&mca->abi_probe_work);
 	cancel_work_sync(&mca->sync_work);
 	platform_set_drvdata(pdev, NULL);
 	return ret;

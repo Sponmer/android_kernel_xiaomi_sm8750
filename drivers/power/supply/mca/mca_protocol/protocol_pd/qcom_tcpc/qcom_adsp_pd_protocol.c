@@ -75,18 +75,59 @@ struct adsp_pd_protocol {
 	int support_keep_pdo;
 };
 
-/* GLINK returns firmware status codes as well as negative transport errors. */
-static int adsp_pd_read_prop(int prop, void *value, size_t size)
+static int adsp_pd_resolve_wire_prop(enum adsp_pd_prop prop)
 {
-	int ret = mca_adsp_glink_read_prop(prop, value, size);
+	enum mca_adsp_abi_ver ver;
 
+	if (prop == PD_PROP_USB_REAL_TYPE ||
+	    (prop >= PD_PROP_VERIFY_PROCESS && prop <= PD_PROP_VDM_REVERSE_AUTH))
+		return prop;
+
+	ver = mca_adsp_glink_get_abi_ver();
+	if (ver == MCA_ADSP_ABI_OS4_0_3)
+		return prop;
+	if (ver != MCA_ADSP_ABI_LEGACY)
+		return -EAGAIN;
+
+	switch (prop) {
+	case PD_PROP_SUPPORT_KEEP_PDO:
+	case PD_PROP_USB_VENDOR_ID:
+	case PD_PROP_PRODUCT_VDO:
+		return -EOPNOTSUPP;
+	case PD_PROP_RESET_VSAFE0V:
+	case PD_PROP_DATA_ROLE:
+	case PD_PROP_CURRENT_STATE:
+	case PD_PROP_ADAPTER_ID:
+		return prop - 1;
+	default:
+		if (prop >= PD_PROP_ADAPTER_SVID && prop <= PD_PROP_GEAR_SHIFT)
+			return prop - 3;
+		return prop;
+	}
+}
+
+/* GLINK returns firmware status codes as well as negative transport errors. */
+static int adsp_pd_read_prop(enum adsp_pd_prop prop, void *value, size_t size)
+{
+	int wire_prop = adsp_pd_resolve_wire_prop(prop);
+	int ret;
+
+	if (wire_prop < 0)
+		return wire_prop;
+
+	ret = mca_adsp_glink_read_prop(wire_prop, value, size);
 	return ret > 0 ? -EIO : ret;
 }
 
-static int adsp_pd_write_prop(int prop, void *value, size_t size)
+static int adsp_pd_write_prop(enum adsp_pd_prop prop, void *value, size_t size)
 {
-	int ret = mca_adsp_glink_write_prop(prop, value, size);
+	int wire_prop = adsp_pd_resolve_wire_prop(prop);
+	int ret;
 
+	if (wire_prop < 0)
+		return wire_prop;
+
+	ret = mca_adsp_glink_write_prop(wire_prop, value, size);
 	return ret > 0 ? -EIO : ret;
 }
 
@@ -254,7 +295,7 @@ static int adsp_pd_protocol_set_pd_verifed(int pd_verifed, void *data)
 	ret = adsp_pd_read_prop(PD_PROP_SUPPORT_KEEP_PDO,
 				&pd->support_keep_pdo,
 				sizeof(pd->support_keep_pdo));
-	if (ret)
+	if (ret && ret != -EOPNOTSUPP)
 		mca_log_err("read keep PDO support failed: %d\n", ret);
 	/* The verification write succeeded; missing optional support stays off. */
 	return 0;
@@ -379,7 +420,7 @@ static int adsp_pd_protocol_request_vdm_cmd(enum uvdm_state cmd,
 					    unsigned int *vdm_data,
 					    unsigned int data_len, void *data)
 {
-	int prop;
+	enum adsp_pd_prop prop;
 
 	if (!vdm_data || !data_len)
 		return -EINVAL;

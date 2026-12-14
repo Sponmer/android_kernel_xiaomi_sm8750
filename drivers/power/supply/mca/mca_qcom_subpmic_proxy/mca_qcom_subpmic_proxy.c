@@ -1057,6 +1057,19 @@ static void qcom_subpmic_report_uevent(const char *fmt, int val)
 	mca_event_report_uevent(&n_data);
 }
 
+static u32 qcom_subpmic_normalize_notify(u32 notify_type)
+{
+	if (!mca_adsp_glink_is_legacy_abi())
+		return notify_type;
+
+	/* Pre-OS4.0.3.0 firmware has no QUICK_REVCHG_CBL (10) notification. */
+	if (notify_type == 10)
+		return SUBPMIC_NOTIFY_OTG_CP_CONFIG;
+	if (notify_type == 11)
+		return SUBPMIC_NOTIFY_SBU_LPD;
+	return notify_type;
+}
+
 static void qcom_subpmic_notify_cb(u32 notify_type, void *data, u32 len,
 				   void *priv)
 {
@@ -1066,6 +1079,8 @@ static void qcom_subpmic_notify_cb(u32 notify_type, void *data, u32 len,
 
 	if (!sc || READ_ONCE(sc->stopping))
 		return;
+
+	notify_type = qcom_subpmic_normalize_notify(notify_type);
 
 	switch (notify_type) {
 	case SUBPMIC_NOTIFY_LPD_STATUS:
