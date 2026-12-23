@@ -5027,14 +5027,14 @@ static void android_rvh_try_to_wake_up(void *unused, struct task_struct *p)
 {
 	struct rq *rq = cpu_rq(task_cpu(p));
 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
-	struct rq_flags rf;
+	unsigned long flags;
 	u64 wallclock;
 	unsigned int old_load;
 	struct walt_related_thread_group *grp = NULL;
 
 	if (unlikely(walt_disabled))
 		return;
-	rq_lock_irqsave(rq, &rf);
+	raw_spin_lock_irqsave(&rq->__lock, flags);
 	old_load = task_load(p);
 	wallclock = walt_sched_clock();
 
@@ -5053,7 +5053,7 @@ static void android_rvh_try_to_wake_up(void *unused, struct task_struct *p)
 		walt_update_task_ravg(rq->curr, rq, TASK_UPDATE, wallclock, 0);
 	walt_update_task_ravg(p, rq, TASK_WAKE, wallclock, 0);
 	note_task_waking(p, wallclock);
-	rq_unlock_irqrestore(rq, &rf);
+	raw_spin_unlock_irqrestore(&rq->__lock, flags);
 
 	rcu_read_lock();
 	grp = task_related_thread_group(p);
