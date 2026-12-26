@@ -437,6 +437,7 @@ struct goodix_ts_board_data {
 	char fw_name[GOODIX_MAX_STR_LABLE_LEN];
 	char cfg_bin[GOODIX_MAX_STR_LABLE_LEN];
 	char cfg_bin_name[GOODIX_MAX_STR_LABLE_LEN];
+	char htc_project_cfg_name[GOODIX_MAX_STR_LABLE_LEN];
 	char limit_csv_name[GOODIX_MAX_STR_LABLE_LEN];
 	u32 touch_expert_array[GAME_ARRAY_LEN * GAME_ARRAY_SIZE];
 };

@@ -41,6 +41,7 @@
 #define PINCTRL_STATE_SUSPEND		"pmx_ts_suspend"
 #define PINCTRL_STATE_BOOT			"pmx_ts_boot"
 
+/* default from warsaw-w-oss; per-device override via goodix,htc-project-cfg-name */
 #define HTC_PROJECT_CFG_NAME		"warsaw_gtp_thp_config.ini"
 
 #ifdef CONFIG_TOUCH_BOOST
@@ -1434,6 +1435,13 @@ static int goodix_parse_dt(struct device_node *node,
 		strncpy(board_data->cfg_bin_name, TS_DEFAULT_CFG_BIN, sizeof(board_data->cfg_bin_name));
 	}
 
+	/* get HAL project config file name (per-device) */
+	r = of_property_read_string(node, "goodix,htc-project-cfg-name", &name_tmp);
+	if (!r) {
+		ts_info("htc project cfg name from dt: %s", name_tmp);
+		strncpy(board_data->htc_project_cfg_name, name_tmp,
+			sizeof(board_data->htc_project_cfg_name) - 1);
+	}
 	r = of_property_count_u32_elems(node, "goodix,touch-expert-array");
 	if (r == GAME_ARRAY_LEN * GAME_ARRAY_SIZE) {
 		of_property_read_u32_array(node,
@@ -4247,7 +4255,10 @@ upgrade:
 	hardware_param.raw_data_buf_size = 5;
 	hardware_param.temp_change_value = 2;
 	memset(hardware_param.config_file_name, 0, 64);
-	memcpy(hardware_param.config_file_name, HTC_PROJECT_CFG_NAME, strlen(HTC_PROJECT_CFG_NAME));
+	if (ts_bdata->htc_project_cfg_name[0])
+		strncpy(hardware_param.config_file_name, ts_bdata->htc_project_cfg_name, 63);
+	else
+		strncpy(hardware_param.config_file_name, HTC_PROJECT_CFG_NAME, 63);
 	memset(hardware_param.driver_version, 0, 64);
 	memcpy(hardware_param.driver_version, GOODIX_DRIVER_VERSION, strlen(GOODIX_DRIVER_VERSION));
 	goodix_lockdown_info_read(hardware_param.lockdown_info);
@@ -4268,7 +4279,9 @@ upgrade:
 #ifdef TOUCH_THP_SUPPORT
 	ts_info("enable thp");
 	hardware_operation.enable_touch_raw = goodix_htc_enable;
-	goodix_core_data->enable_touch_raw = 1;
+	/* uwu: default to coordinate mode when THP HAL is unavailable;
+	 * enable_touch_raw=1 makes the driver discard coordinate packets. */
+	goodix_core_data->enable_touch_raw = 0;
 #ifdef TOUCH_DUMP_TIC_SUPPORT
 	goodix_core_data->dump_type = DUMP_OFF;
 #endif //TOUCH_DUMP_TIC_SUPPORT
