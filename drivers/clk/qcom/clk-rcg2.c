@@ -202,31 +202,6 @@ static int clk_rcg2_set_parent(struct clk_hw *hw, u8 index)
 	return update_config(rcg);
 }
 
-static int clk_rcg2_set_force_enable(struct clk_hw *hw)
-{
-	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-	int ret, count;
-
-	ret = regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
-					CMD_ROOT_EN, CMD_ROOT_EN);
-	if (ret)
-		return ret;
-
-	for (count = 500; count > 0; count--) {
-		ret = clk_rcg2_is_enabled(hw);
-		if (ret < 0)
-			return ret;
-		if (ret)
-			return 0;
-
-		/* Delay for 1usec and retry polling the status bit */
-		udelay(1);
-	}
-
-	WARN_CLK(hw, 1, "rcg didn't turn on.");
-	return -ETIMEDOUT;
-}
-
 static int clk_rcg2_clear_force_enable(struct clk_hw *hw)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
@@ -235,14 +210,41 @@ static int clk_rcg2_clear_force_enable(struct clk_hw *hw)
 					CMD_ROOT_EN, 0);
 }
 
-static bool clk_rcg2_is_force_enabled(struct clk_hw *hw)
+/* Release only the force vote acquired by this operation. */
+static int clk_rcg2_restore_force_enable(struct clk_hw *hw, bool changed, int ret)
+{
+	int err;
+
+	if (!changed)
+		return ret;
+
+	err = clk_rcg2_clear_force_enable(hw);
+	return ret ? ret : err;
+}
+
+static int clk_rcg2_set_force_enable(struct clk_hw *hw, bool *changed)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-	u32 val = 0;
+	int ret, count;
 
-	regmap_read(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG, &val);
+	ret = regmap_update_bits_check(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
+				       CMD_ROOT_EN, CMD_ROOT_EN, changed);
+	if (ret)
+		return ret;
 
-	return val & CMD_ROOT_EN;
+	for (count = 500; count > 0; count--) {
+		ret = clk_rcg2_is_enabled(hw);
+		if (ret < 0)
+			return clk_rcg2_restore_force_enable(hw, *changed, ret);
+		if (ret)
+			return 0;
+
+		/* Delay for 1usec and retry polling the status bit */
+		udelay(1);
+	}
+
+	WARN_CLK(hw, 1, "rcg didn't turn on.");
+	return clk_rcg2_restore_force_enable(hw, *changed, -ETIMEDOUT);
 }
 
 static int prepare_enable_rcg_srcs(struct clk *curr, struct clk *new)
@@ -609,7 +611,7 @@ static int __clk_rcg2_set_rate(struct clk_hw *hw, unsigned long rate,
 	const struct freq_tbl *f, *f_curr;
 	int ret, curr_src_index, new_src_index;
 	struct clk_hw *curr_src = NULL, *new_src = NULL;
-	bool force_enabled = false;
+	bool changed;
 
 	switch (policy) {
 	case FLOOR:
@@ -663,20 +665,17 @@ static int __clk_rcg2_set_rate(struct clk_hw *hw, unsigned long rate,
 		ret = prepare_enable_rcg_srcs(curr_src->clk, new_src->clk);
 		if (ret)
 			return ret;
-		force_enabled = clk_rcg2_is_force_enabled(hw);
-		if (!force_enabled)
-			clk_rcg2_set_force_enable(hw);
+		ret = clk_rcg2_set_force_enable(hw, &changed);
+		if (!ret) {
+			ret = clk_rcg2_configure(rcg, f);
+			ret = clk_rcg2_restore_force_enable(hw, changed, ret);
+		}
+		disable_unprepare_rcg_srcs(curr_src->clk, new_src->clk);
+	} else {
+		ret = clk_rcg2_configure(rcg, f);
 	}
-
-	ret = clk_rcg2_configure(rcg, f);
 	if (ret)
 		return ret;
-
-	if (rcg->flags & FORCE_ENABLE_RCG) {
-		if (!force_enabled)
-			clk_rcg2_clear_force_enable(hw);
-		disable_unprepare_rcg_srcs(curr_src->clk, new_src->clk);
-	}
 
 	/* Update current frequency with the requested frequency. */
 	rcg->current_freq = rate;
@@ -794,13 +793,14 @@ static int clk_rcg2_enable(struct clk_hw *hw)
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
 	unsigned long rate;
 	const struct freq_tbl *f;
+	bool changed;
 	int ret;
 
-	if (rcg->flags & FORCE_ENABLE_RCG)
-		clk_rcg2_set_force_enable(hw);
-
-	if (!rcg->enable_safe_config)
+	if (!rcg->enable_safe_config) {
+		if (rcg->flags & FORCE_ENABLE_RCG)
+			return clk_rcg2_set_force_enable(hw, &changed);
 		return 0;
+	}
 
 	/*
 	 * Switch from CXO to the stashed mux selection. Force enable and
@@ -824,13 +824,13 @@ static int clk_rcg2_enable(struct clk_hw *hw)
 	if (rate == cxo_f.freq)
 		f = &cxo_f;
 
-	if (!(rcg->flags & FORCE_ENABLE_RCG))
-		clk_rcg2_set_force_enable(hw);
+	ret = clk_rcg2_set_force_enable(hw, &changed);
+	if (ret)
+		return ret;
 
 	ret = clk_rcg2_configure(rcg, f);
-
-	if (!(rcg->flags & FORCE_ENABLE_RCG))
-		clk_rcg2_clear_force_enable(hw);
+	if (ret || !(rcg->flags & FORCE_ENABLE_RCG))
+		return clk_rcg2_restore_force_enable(hw, changed, ret);
 
 	return ret;
 }
@@ -838,6 +838,7 @@ static int clk_rcg2_enable(struct clk_hw *hw)
 static void clk_rcg2_disable(struct clk_hw *hw)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	bool changed;
 	int ret;
 
 	if (!rcg->enable_safe_config) {
@@ -861,11 +862,16 @@ static void clk_rcg2_disable(struct clk_hw *hw)
 	 * enabled at this point, and the CXO source is always on while APPS is
 	 * online. Therefore, the RCG can safely be switched.
 	 */
-	clk_rcg2_set_force_enable(hw);
-	ret = clk_rcg2_configure(rcg, &cxo_f);
+	ret = clk_rcg2_set_force_enable(hw, &changed);
+	if (!ret) {
+		ret = clk_rcg2_configure(rcg, &cxo_f);
+		ret = clk_rcg2_restore_force_enable(hw, changed || (rcg->flags & FORCE_ENABLE_RCG),
+						    ret);
+	} else if (rcg->flags & FORCE_ENABLE_RCG) {
+		clk_rcg2_clear_force_enable(hw);
+	}
 	if (ret)
-		pr_err("%s: CXO configuration failed\n", clk_hw_get_name(hw));
-	clk_rcg2_clear_force_enable(hw);
+		pr_err("%s: CXO configuration failed: %d\n", clk_hw_get_name(hw), ret);
 }
 
 static struct clk_regmap_ops clk_rcg2_regmap_ops = {
@@ -1455,19 +1461,15 @@ static int
 clk_rcg2_shared_force_enable_clear(struct clk_hw *hw, const struct freq_tbl *f)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	bool changed;
 	int ret;
 
-	ret = clk_rcg2_set_force_enable(hw);
+	ret = clk_rcg2_set_force_enable(hw, &changed);
 	if (ret)
 		return ret;
 
 	ret = clk_rcg2_configure(rcg, f);
-	if (ret) {
-		clk_rcg2_clear_force_enable(hw);
-		return ret;
-	}
-
-	return clk_rcg2_clear_force_enable(hw);
+	return clk_rcg2_restore_force_enable(hw, changed, ret);
 }
 
 static int __clk_rcg2_shared_set_rate(struct clk_hw *hw, unsigned long rate,
@@ -1526,37 +1528,38 @@ static int clk_rcg2_shared_set_floor_rate_and_parent(struct clk_hw *hw,
 static int clk_rcg2_shared_enable(struct clk_hw *hw)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	bool changed;
 	int ret;
 
 	/*
 	 * Set the update bit because required configuration has already
 	 * been written in clk_rcg2_shared_set_rate()
 	 */
-	ret = clk_rcg2_set_force_enable(hw);
+	ret = clk_rcg2_set_force_enable(hw, &changed);
 	if (ret)
 		return ret;
 
 	/* Write back the stored configuration corresponding to current rate */
 	ret = regmap_write(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG, rcg->parked_cfg);
-	if (ret)
-		return ret;
+	if (!ret)
+		ret = update_config(rcg);
 
-	ret = update_config(rcg);
-	if (ret)
-		return ret;
-
-	return clk_rcg2_clear_force_enable(hw);
+	return clk_rcg2_restore_force_enable(hw, changed, ret);
 }
 
-static void clk_rcg2_shared_disable(struct clk_hw *hw)
+static int clk_rcg2_shared_park(struct clk_hw *hw)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	bool changed;
+	int ret;
 
 	/*
 	 * Store current configuration as switching to safe source would clear
 	 * the SRC and DIV of CFG register
 	 */
-	regmap_read(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG, &rcg->parked_cfg);
+	ret = regmap_read(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG, &rcg->parked_cfg);
+	if (ret)
+		return ret;
 
 	/*
 	 * Park the RCG at a safe configuration - sourced off of safe source.
@@ -1566,14 +1569,25 @@ static void clk_rcg2_shared_disable(struct clk_hw *hw)
 	 * the safe source is always on while application processor subsystem
 	 * is online. Therefore, the RCG can safely switch its parent.
 	 */
-	clk_rcg2_set_force_enable(hw);
+	ret = clk_rcg2_set_force_enable(hw, &changed);
+	if (ret)
+		return ret;
 
-	regmap_write(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG,
-		     rcg->safe_src_index << CFG_SRC_SEL_SHIFT);
+	ret = regmap_write(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG,
+			   rcg->safe_src_index << CFG_SRC_SEL_SHIFT);
+	if (!ret)
+		ret = update_config(rcg);
 
-	update_config(rcg);
+	/* A parked shared RCG must also drop a force vote inherited at boot. */
+	return clk_rcg2_restore_force_enable(hw, changed || !ret, ret);
+}
 
-	clk_rcg2_clear_force_enable(hw);
+static void clk_rcg2_shared_disable(struct clk_hw *hw)
+{
+	int ret = clk_rcg2_shared_park(hw);
+
+	if (ret)
+		pr_err("%s: failed to park RCG: %d\n", clk_hw_get_name(hw), ret);
 }
 
 static u8 clk_rcg2_shared_get_parent(struct clk_hw *hw)
@@ -1641,9 +1655,7 @@ static int clk_rcg2_shared_init(struct clk_hw *hw)
 	 * can never get stuck on or off. This ensures the GDSC can't get
 	 * wedged.
 	 */
-	clk_rcg2_shared_disable(hw);
-
-	return 0;
+	return clk_rcg2_shared_park(hw);
 }
 
 const struct clk_ops clk_rcg2_shared_ops = {

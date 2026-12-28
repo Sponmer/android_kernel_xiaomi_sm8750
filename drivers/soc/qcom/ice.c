@@ -316,16 +316,14 @@ int qcom_ice_resume(struct qcom_ice *ice)
 	if (ice->handle_clks) {
 		err = clk_prepare_enable(ice->core_clk);
 		if (err) {
-			dev_err(dev, "failed to enable core clock (%d)\n",
-				err);
+			dev_err(dev, "Failed to enable core clock: %d\n", err);
 			return err;
 		}
 
 		err = clk_prepare_enable(ice->iface_clk);
 		if (err) {
 			clk_disable_unprepare(ice->core_clk);
-			dev_err(dev, "failed to enable iface clock (%d)\n",
-				err);
+			dev_err(dev, "Failed to enable iface clock: %d\n", err);
 			return err;
 		}
 	}

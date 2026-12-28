@@ -844,9 +844,12 @@ static int etm4_enable_perf(struct coresight_device *csdev,
 
 	/* And enable it */
 	ret = etm4_enable_hw(drvdata);
-	if (!ret)
-		return 0;
+	if (ret)
+		goto err_atid;
 
+	return 0;
+
+err_atid:
 	coresight_csr_set_etr_atid(csdev, drvdata->trcid, false, etm_event_get_path(event));
 err_cfg:
 	if (cfg_hash)

@@ -66,6 +66,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <uapi/linux/virtio_mmio.h>
@@ -110,11 +111,12 @@ struct virtio_mmio_device {
 	void __iomem *base;
 	unsigned long version;
 
-	/* True if enable_irq_wake() succeeded for the shared IRQ. */
-	bool wake_irq_enabled;
 #ifdef CONFIG_VIRTIO_MMIO_SWIOTLB
 	struct virtio_mem_pool *mem_pool;
 #endif
+
+	/* True if enable_irq_wake() succeeded for the shared IRQ. */
+	bool wake_irq_enabled;
 };
 
 /* Configuration interface */
