@@ -54,7 +54,7 @@ _HAOTIAN_EXTERNAL_MODULE_TARGETS = [
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/camera-kernel:sun_{variant}_cameramsger",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/camera-kernel:sun_{variant}_mi_cam",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/audio-kernel:sun_{variant}_cs35l43_dlkm",
-    "//kernel/xiaomi/sm8750-modules/qcom/opensource/touch-drivers:sun_{variant}_touch_modules",
+    "//kernel/xiaomi/sm8750-modules/qcom/opensource/touch-drivers:haotian_{variant}_touch_modules",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/wlan/qcacld-3.0:sun_{variant}_qca_cld_peach-v2",
     "//kernel/xiaomi/sm8750-modules/st/opensource/driver:sun_{variant}_stm_nfc_i2c",
     "//kernel/xiaomi/sm8750-modules/st/opensource/eSE-driver:sun_{variant}_stm_st54se_gpio",

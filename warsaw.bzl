@@ -44,7 +44,7 @@ _WARSAW_EXTERNAL_MODULE_TARGETS = [
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/camera-kernel:sun_{variant}_cameramsger",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/camera-kernel:sun_{variant}_mi_cam",
     "//kernel/xiaomi/sm8750-modules/nxp/opensource/driver:sun_{variant}_nxp-nci",
-    "//kernel/xiaomi/sm8750-modules/qcom/opensource/touch-drivers:sun_{variant}_touch_modules",
+    "//kernel/xiaomi/sm8750-modules/qcom/opensource/touch-drivers:warsaw_{variant}_touch_modules",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/wlan/qcacld-3.0:sun_{variant}_qca_cld_kiwi-v2",
 ]
 

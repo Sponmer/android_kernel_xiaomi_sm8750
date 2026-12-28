@@ -61,7 +61,7 @@ _PIANO_EXTERNAL_MODULE_TARGETS = [
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/camera-kernel:sun_{variant}_cameramsger",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/camera-kernel:sun_{variant}_mi_cam",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/audio-kernel:piano_{variant}_fs19xx_dlkm",
-    "//kernel/xiaomi/sm8750-modules/qcom/opensource/touch-drivers:sun_{variant}_touch_modules",
+    "//kernel/xiaomi/sm8750-modules/qcom/opensource/touch-drivers:piano_{variant}_touch_modules",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/wlan/qcacld-3.0:sun_{variant}_qca_cld_peach-v2",
 ]
 

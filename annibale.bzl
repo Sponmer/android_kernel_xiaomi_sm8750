@@ -52,7 +52,7 @@ _ANNIBALE_EXTERNAL_MODULE_TARGETS = [
     "//kernel/xiaomi/sm8750-modules/nxp/opensource/driver:sun_{variant}_nxp-nci",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/audio-kernel:annibale_{variant}_sia91xx_dlkm",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/audio-kernel:annibale_{variant}_sia91xx_tuning_dlkm",
-    "//kernel/xiaomi/sm8750-modules/qcom/opensource/touch-drivers:sun_{variant}_touch_modules",
+    "//kernel/xiaomi/sm8750-modules/qcom/opensource/touch-drivers:annibale_{variant}_touch_modules",
     "//kernel/xiaomi/sm8750-modules/qcom/opensource/wlan/qcacld-3.0:sun_{variant}_qca_cld_kiwi-v2",
 ]
 
