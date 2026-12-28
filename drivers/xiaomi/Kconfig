@@ -62,8 +62,6 @@ config TARGET_PRODUCT_XUANYUAN
 config XIAOMI_TOUCH_EXTERNAL
 	bool "External Xiaomi touch framework"
 	depends on MODULES && INPUT_TOUCHSCREEN && QCOM_PANEL_EVENT_NOTIFIER
-	depends on !TOUCHSCREEN_XIAOMI_TOUCHFEATURE
-	depends on !TOUCHSCREEN_SYNA_TCM2 && !TOUCHSCREEN_GOODIX_BRL_9916K
 
 config XIAOMI_TOUCH_SYNA_TCM2
 	tristate "External Synaptics TCM2 touchscreen"
