@@ -71,6 +71,18 @@ config XIAOMI_TOUCH_GOODIX_9916K
 	tristate "External Goodix 9916K touchscreen"
 	depends on XIAOMI_TOUCH_EXTERNAL && SPI && I2C && m
 
+config XIAOMI_TOUCH_FOCALTECH_3685G
+	tristate "External FocalTech 3685G touchscreen"
+	depends on XIAOMI_TOUCH_EXTERNAL && SPI && m
+
+config XIAOMI_TOUCH_NT36532
+	tristate "External Novatek NT36532 touchscreen"
+	depends on XIAOMI_TOUCH_EXTERNAL && SPI && m
+
+config XIAOMI_TOUCH_BIXI_O8
+	tristate "External Bixi dual-screen touchscreens"
+	depends on XIAOMI_TOUCH_EXTERNAL && SPI && I2C && m
+
 config QCOM_EXTERNAL_DISPLAY
 	tristate "External Qualcomm display driver"
 	depends on ARCH_SUN && DRM && m
